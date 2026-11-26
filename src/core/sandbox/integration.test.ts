@@ -5,6 +5,11 @@
  * pipeline e2e uses a pre-pulled alpine/git image (a few MB); the real
  * SWE-bench eval-image path is exercised the same way in CI (map fog: CI
  * runners must support Docker with a configurable registry mirror).
+ *
+ * `envActivation: ""` throughout: alpine has no `/opt/miniconda3`, so the
+ * fixture opts out of the eval-image conda activation the real images need
+ * (see `SWEBENCH_ENV_ACTIVATION`); the activation itself is asserted in
+ * `swebench-verify.test.ts`.
  */
 import { afterAll, describe, expect, test } from "bun:test";
 import { DockerCli } from "./docker";
@@ -193,6 +198,7 @@ describe("SWE-bench verification pipeline (integration, alpine/git)", () => {
         ),
         modelPatch,
         { perTestTimeoutMs: 30_000, suiteTimeoutMs: 120_000 },
+        { envActivation: "" },
       );
       expect(outcome.patchApplied).toBe(true);
       expect(outcome.results.failToPass).toEqual({
@@ -250,6 +256,7 @@ describe("SWE-bench verification pipeline (integration, alpine/git)", () => {
         gitInstance(baseCommit, ["test_feature (tests.test_x.FeatureTests)"], []),
         "this is not a valid patch",
         { perTestTimeoutMs: 30_000, suiteTimeoutMs: 120_000 },
+        { envActivation: "" },
       );
       expect(outcome.patchApplied).toBe(false);
       expect(outcome.applyError).not.toBeNull();

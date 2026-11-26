@@ -14,6 +14,24 @@ export const SANDBOX_SPEC_V1 = "docker:4cpu:16gb";
 /** Registry-prefix env var: prepended to image refs for Docker Hub mirrors. */
 export const REGISTRY_PREFIX_ENV = "SWEBENCH_IMAGE_PREFIX";
 
+/**
+ * The eval image's `testbed` conda env, activated the way official
+ * `eval.sh` does it (SWE-bench harness 2.1.8 `test_spec.make_eval_script_list`):
+ * `source /opt/miniconda3/bin/activate && conda activate testbed`.
+ *
+ * The images put **base** conda on PATH (`ENV PATH=/opt/miniconda3/bin:$PATH`,
+ * `dockerfiles.py`) and only activate `testbed` from `/root/.bashrc` — a file no
+ * `docker exec sh -c` or `bash -c` ever reads. Without this prefix `pytest` is
+ * absent (exit 127) and `./tests/runtests.py` / `bin/test` run under base python
+ * (import errors): every listed test fails, silently, for every attempt.
+ *
+ * Sourced via `.` (POSIX) rather than `source` (bash-only) so the prefix works
+ * under the `sh -c` the verification phase uses. Fixtures without conda opt out
+ * with an empty prefix.
+ */
+export const SWEBENCH_ENV_ACTIVATION =
+  ". /opt/miniconda3/etc/profile.d/conda.sh && conda activate testbed && ";
+
 /** Grace period the in-container `timeout -k` gets before the SIGKILL. */
 const KILL_AFTER_SECONDS = 10;
 

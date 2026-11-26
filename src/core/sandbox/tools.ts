@@ -4,10 +4,15 @@
  * tool calls into typed args; this layer executes them inside /testbed and
  * returns the ADR-0006 metering record per call. Sandbox startup and pulls
  * are never metered — only these per-call records are the Tool Cost input.
+ *
+ * Harness-authored commands are POSIX sh (the ADR-0007 build amendment); only
+ * `run_command` runs the model's bash verbatim — with the eval image's
+ * `testbed` conda env activated, so the model sees the same shell official
+ * SWE-bench hands an agent (see `SWEBENCH_ENV_ACTIVATION`).
  */
 
 import type { ExecOptions, ExecResult } from "./docker";
-import { tailBytes } from "./docker";
+import { SWEBENCH_ENV_ACTIVATION, tailBytes } from "./docker";
 import type { ToolCallMetering } from "../types";
 
 export const TOOL_NAMES = [
@@ -23,10 +28,15 @@ export type ToolName = (typeof TOOL_NAMES)[number];
 /** What a tool needs from the container layer — a bound view of one DockerCli.exec. */
 export interface ToolSandbox {
   readonly containerName: string;
+  /** Shell prefix that activates the image's testbed env; "" for fixtures without conda. */
+  readonly envActivation?: string;
   readonly exec: (argv: readonly string[], options: ExecOptions) => Promise<ExecResult>;
 }
 
-/** Bind one container so tool calls run inside it for the epoch's lifetime. */
+/**
+ * Bind one container so tool calls run inside it for the epoch's lifetime.
+ * The default activation is the eval-image contract; fixtures opt out with "".
+ */
 export function sessionFor(
   exec: (
     containerName: string,
@@ -34,9 +44,11 @@ export function sessionFor(
     options: ExecOptions,
   ) => Promise<ExecResult>,
   containerName: string,
+  envActivation: string = SWEBENCH_ENV_ACTIVATION,
 ): ToolSandbox {
   return {
     containerName,
+    envActivation,
     exec: (argv, options) => exec(containerName, argv, options),
   };
 }
@@ -95,7 +107,7 @@ function metering(toolName: ToolName, result: ExecResult): ToolCallMetering {
   };
 }
 
-/** Compose the model-facing output: stdout tail, stderr on failure, bounded. */
+/** Compose the model-facing output: stdout tail, stderr on failure, bounded to the ADR-0007 8KB. */
 function composeOutput(toolName: ToolName, result: ExecResult, note?: string): string {
   const parts: string[] = [];
   if (note !== undefined) parts.push(note);
@@ -104,7 +116,7 @@ function composeOutput(toolName: ToolName, result: ExecResult, note?: string): s
   if (result.exitCode !== 0 && !result.timedOut) {
     parts.push(`(${toolName} exited with code ${result.exitCode})`);
   }
-  return tailBytes(parts.join("\n"), 8_400) ?? "";
+  return tailBytes(parts.join("\n"), 8_192) ?? "";
 }
 
 /**
@@ -122,11 +134,7 @@ export async function runTool(
 
   switch (name) {
     case "list_files": {
-      argv = [
-        "bash",
-        "-c",
-        "find /testbed \\( -name .git -o -name __pycache__ \\) -prune -o -print",
-      ];
+      argv = ["sh", "-c", "find /testbed \\( -name .git -o -name __pycache__ \\) -prune -o -print"];
       break;
     }
     case "read_file": {
@@ -134,38 +142,42 @@ export async function runTool(
       if (startLine !== undefined && (!Number.isInteger(startLine) || startLine < 1)) {
         throw new Error(`read_file: invalid startLine ${startLine}`);
       }
-      if (
-        (endLine !== undefined && !Number.isInteger(endLine)) ||
-        (startLine !== undefined && endLine !== undefined && endLine < startLine)
-      ) {
+      if (endLine !== undefined && (!Number.isInteger(endLine) || endLine < 1)) {
+        throw new Error(`read_file: invalid endLine ${endLine}`);
+      }
+      if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
         throw new Error(`read_file: invalid line range ${startLine}-${endLine}`);
       }
       const target = anchoredPath(path);
-      argv = [
-        "bash",
-        "-c",
+      // An open range is still a range: startLine alone means "to end of file".
+      const range =
         startLine !== undefined && endLine !== undefined
-          ? `sed -n '${startLine},${endLine}p' ${shq(target)}`
-          : `cat ${shq(target)}`,
-      ];
+          ? `sed -n '${startLine},${endLine}p'`
+          : startLine !== undefined
+            ? `sed -n '${startLine},$p'`
+            : endLine !== undefined
+              ? `sed -n '1,${endLine}p'`
+              : null;
+      argv = ["sh", "-c", range === null ? `cat ${shq(target)}` : `${range} ${shq(target)}`];
       break;
     }
     case "write_file": {
       const { path, content } = args as WriteFileArgs;
       const target = anchoredPath(path);
       const dir = target.slice(0, target.lastIndexOf("/"));
-      argv = ["bash", "-c", `mkdir -p ${shq(dir)} && cat > ${shq(target)}`];
+      argv = ["sh", "-c", `mkdir -p ${shq(dir)} && cat > ${shq(target)}`];
       stdin = content;
       break;
     }
     case "search": {
       const { pattern } = args as SearchArgs;
       // -e keeps a leading-dash pattern from becoming a grep flag
-      argv = ["bash", "-c", `grep -rIn --exclude-dir=.git -e ${shq(pattern)} /testbed`];
+      argv = ["sh", "-c", `grep -rIn --exclude-dir=.git -e ${shq(pattern)} /testbed`];
       break;
     }
     case "run_command": {
-      argv = ["bash", "-c", (args as RunCommandArgs).command];
+      // The model's bash verbatim, inside the eval image's testbed env.
+      argv = ["bash", "-c", `${sandbox.envActivation ?? ""}${(args as RunCommandArgs).command}`];
       break;
     }
     default: {
