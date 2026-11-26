@@ -32,10 +32,16 @@ const TESTS = [
 /** Fake runner scripting outcomes per test index, recording the runs it saw. */
 function fakeRunner(
   scripted: CodeTestResult["outcome"][],
-): CodeTestRunner & { runs: CodeTestRun[] } {
+): CodeTestRunner & { runs: CodeTestRun[]; prepared: string[] } {
   const runs: CodeTestRun[] = [];
+  const prepared: string[] = [];
   return {
     runs,
+    prepared,
+    prepare(image: string): Promise<void> {
+      prepared.push(image);
+      return Promise.resolve();
+    },
     runTest(run: CodeTestRun): Promise<CodeTestResult> {
       runs.push(run);
       const outcome = scripted[runs.length - 1] ?? "error";
@@ -145,5 +151,23 @@ describe("runVerifier: mbpp_unit_tests", () => {
       expect(run.image).toBe("python:3.12-slim");
       expect(run.networkOff).toBe(true);
     }
+  });
+
+  test("the pinned image is prepared once, before any test runs", async () => {
+    const order: string[] = [];
+    const runner: CodeTestRunner = {
+      prepare(image: string): Promise<void> {
+        order.push(`prepare ${image}`);
+        return Promise.resolve();
+      },
+      runTest(run: CodeTestRun): Promise<CodeTestResult> {
+        order.push(`run ${run.timeoutMs}`);
+        return Promise.resolve({ outcome: "passed", message: null });
+      },
+    };
+    await runVerifier(instance(TESTS), "def f(): pass", { codeTestRunner: runner });
+    // A cold image must not spend the 10s/30s budgets pulling (ADR-0005
+    // amendment): prepare comes first, exactly once, and does not eat them.
+    expect(order).toEqual(["prepare python:3.12-slim", "run 10000", "run 10000", "run 10000"]);
   });
 });

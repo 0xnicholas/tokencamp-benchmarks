@@ -11,6 +11,13 @@
  * max-over-candidates logic is the `drop_em_f1` verifier's job, operating on
  * the frozen dataset's string-form answers instead of DROP's JSON answer blobs.
  *
+ * The metric core also inherits CPython behavior that JS defaults get wrong, so
+ * it is reproduced explicitly below: Unicode-aware `\b` (article boundaries),
+ * `str.split()`/`str.strip()`'s whitespace set, `float()`'s grammar and trim
+ * set (including every Unicode `Nd` digit), and numpy's half-even rounding.
+ * Every one of these was a measurable divergence from the script under
+ * adversarial input; the differential fuzz (90k+ cases) is exact.
+ *
  * The canonical test literals live in `drop-eval.test.ts`, vendored from
  * `allennlp/tests/tools/drop_eval_test.py` at the same revision.
  */
@@ -18,62 +25,110 @@
 /** Python `string.punctuation` — ASCII only. */
 const PUNCTUATION = new Set("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~");
 
+/**
+ * Python's `str` word characters — the basis of its Unicode-aware `\b`:
+ * `str.isalnum()` (letters + numbers) plus underscore. JS's own `\b` is
+ * ASCII-only, so `\b(a|an|the)\b` would strip the article out of e.g. `aé`
+ * (`é` is not a JS word char) where Python leaves the token intact.
+ */
+const PY_WORD_CLASS = "[\\p{L}\\p{N}_]";
+const ARTICLE_PATTERN = new RegExp(`(?<!${PY_WORD_CLASS})(?:a|an|the)(?!${PY_WORD_CLASS})`, "gu");
+
 /** `_remove_articles`: case-sensitive (the canonical pipeline lowercases first). */
 function removeArticles(text: string): string {
-  return text.replace(/\b(a|an|the)\b/gu, " ");
+  return text.replace(ARTICLE_PATTERN, " ");
 }
 
-/** `_white_space_fix`: Python's `" ".join(text.split())` — collapse + strip. */
+/** Character class of Python's `str.isspace()` set (what `str.split()` splits on). */
+const PY_SPACE_CLASS =
+  "\\t\\n\\v\\f\\r \\x1c-\\x1f\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const PY_SPACE_RUN = new RegExp(`[${PY_SPACE_CLASS}]+`, "gu");
+const PY_SPACE_TRIM = new RegExp(`^[${PY_SPACE_CLASS}]+|[${PY_SPACE_CLASS}]+$`, "gu");
+
+/** Python `str.strip()` — JS `trim()` also strips U+FEFF and misses U+001C–U+001F. */
+function pyStrip(text: string): string {
+  return text.replace(PY_SPACE_TRIM, "");
+}
+
+/**
+ * `_white_space_fix`: Python's `" ".join(text.split())` — split on runs of
+ * `str.isspace()` characters, drop empties, rejoin. JS `\s` is a different set
+ * (it includes U+FEFF and misses U+001C–U+001F and U+0085).
+ */
 function whiteSpaceFix(text: string): string {
   return text
-    .split(/\s+/)
+    .split(PY_SPACE_RUN)
     .filter((part) => part !== "")
     .join(" ");
 }
 
 /**
+ * Characters CPython's `float()` strips from both ends: the Unicode
+ * space-separator set plus U+0085 — but *not* U+001C–U+001F or U+FEFF, which
+ * `str.isspace()`/JS `\s` disagree about.
+ */
+const PY_FLOAT_SPACE_CLASS =
+  "\\t\\n\\v\\f\\r \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
+const PY_FLOAT_TRIM = new RegExp(`^[${PY_FLOAT_SPACE_CLASS}]+|[${PY_FLOAT_SPACE_CLASS}]+$`, "gu");
+const PY_FLOAT_LEADING_SPACE = new RegExp(`^[${PY_FLOAT_SPACE_CLASS}]`, "u");
+/** Python `float()`'s literal grammar once digits are ASCII and underscores are gone. */
+const PY_FLOAT_GRAMMAR = /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/;
+
+/**
+ * Unicode decimal digits (`Nd`) come in ten-character sequences encoding 0–9,
+ * and adjacent sequences share a contiguous code-point run, so a digit's value
+ * is its offset from the run start, modulo 10. (Python's `float()` accepts any
+ * of them — `float("۵")` is 5.0; JS `Number` takes ASCII only.)
+ */
+const ASCII_DIGITS = new Map<number, string>();
+
+function isDecimalDigit(codePoint: number): boolean {
+  return /^\p{Nd}$/u.test(String.fromCodePoint(codePoint));
+}
+
+function asciiDigit(ch: string): string {
+  const codePoint = ch.codePointAt(0)!;
+  const cached = ASCII_DIGITS.get(codePoint);
+  if (cached !== undefined) return cached;
+  let start = codePoint;
+  while (start > 0 && isDecimalDigit(start - 1)) start -= 1;
+  const digit = String((codePoint - start) % 10);
+  ASCII_DIGITS.set(codePoint, digit);
+  return digit;
+}
+
+/**
  * Python `float(text)` semantics: `inf`/`infinity`/`nan` words (signed), PEP
- * 515 underscores strictly between digits, and Unicode decimal digits (each Nd
- * block encodes 0–9 contiguously, so the digit value is codePoint % 10 —
- * Python accepts `"５"` as 5.0; JS `Number` does not). Rejects hex/binary/
- * octal literals and anything else. Returns null when float() would raise.
+ * 515 underscores strictly between digits, any Unicode decimal digit (Python
+ * accepts `"۵"` as 5.0; JS `Number` does not), and CPython's own whitespace
+ * trim. Rejects hex/binary/octal literals and anything else. Returns null when
+ * float() would raise.
  */
 function pyParseFloat(text: string): number | null {
-  const trimmed = text.trim();
+  const trimmed = text.replace(PY_FLOAT_TRIM, "");
   if (trimmed === "") return null;
   const sign = trimmed[0] === "+" ? 1 : trimmed[0] === "-" ? -1 : 0;
   const body = sign === 0 ? trimmed : trimmed.slice(1);
   if (body === "") return null;
+  // Whitespace between the sign and the digits is a Python ValueError (and JS
+  // `Number` would silently trim it).
+  if (PY_FLOAT_LEADING_SPACE.test(body)) return null;
   if (/^inf(?:inity)?$/i.test(body)) return sign < 0 ? -Infinity : Infinity;
   if (/^nan$/i.test(body)) return NaN;
-  const ascii = [...body]
-    .map((ch) => {
-      // Python accepts any Unicode Nd digit; JS Number() only ASCII. NFKC maps
-      // the compatibility forms (fullwidth ５ → 5 — the realistic non-ASCII
-      // case) onto ASCII while other-script Nd digits (Arabic-Indic ٥) stay
-      // unmapped and reject — a documented, dataset-scoped deviation.
-      if (!/\p{Nd}/u.test(ch)) return ch;
-      const nfkc = ch.normalize("NFKC");
-      return /^[0-9]$/.test(nfkc) ? nfkc : ch;
-    })
-    .join("");
+  const ascii = [...body].map((ch) => (/^\p{Nd}$/u.test(ch) ? asciiDigit(ch) : ch)).join("");
   // PEP 515: underscores are legal only strictly between two digits (integer,
   // fraction, and exponent parts alike).
-  if (ascii.includes("_")) {
-    let stripped = ascii;
-    while (/([0-9])_([0-9])/.test(stripped)) {
-      stripped = stripped.replace(/([0-9])_([0-9])/g, "$1$2");
+  let candidate = ascii;
+  if (candidate.includes("_")) {
+    while (/([0-9])_([0-9])/.test(candidate)) {
+      candidate = candidate.replace(/([0-9])_([0-9])/g, "$1$2");
     }
-    if (stripped.includes("_")) return null;
-    if (/^0[xob]/i.test(stripped)) return null;
-    return finish(Number(stripped));
+    if (candidate.includes("_")) return null;
   }
-  if (/^0[xob]/i.test(ascii)) return null;
-  return finish(Number(ascii));
-}
-
-function finish(parsed: number): number | null {
-  return Number.isNaN(parsed) ? null : parsed;
+  // Explicit grammar instead of `Number()`: JS's parser trims its own
+  // whitespace (U+FEFF) and reads 0x/0b/0o literals, neither of which Python
+  // `float()` accepts.
+  return PY_FLOAT_GRAMMAR.test(candidate) ? Number(candidate) : null;
 }
 
 function isNumber(text: string): boolean {
@@ -136,10 +191,7 @@ export function normalizeAnswer(text: string): string {
   const parts = tokenize(text).map((token) =>
     whiteSpaceFix(removeArticles(normalizeNumber(removePunc(token.toLowerCase())))),
   );
-  return parts
-    .filter((part) => part.trim() !== "")
-    .join(" ")
-    .trim();
+  return pyStrip(parts.filter((part) => pyStrip(part) !== "").join(" "));
 }
 
 interface AnswerBags {

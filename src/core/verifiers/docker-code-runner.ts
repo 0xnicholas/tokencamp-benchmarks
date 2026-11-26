@@ -40,9 +40,48 @@ print(json.dumps({"outcome": "passed"}))
  */
 export class DockerCodeTestRunner implements CodeTestRunner {
   readonly #dockerBin: string;
+  readonly #pullTimeoutMs: number;
 
-  constructor(dockerBin = "docker") {
+  constructor(dockerBin = "docker", pullTimeoutMs = 600_000) {
     this.#dockerBin = dockerBin;
+    this.#pullTimeoutMs = pullTimeoutMs;
+  }
+
+  /**
+   * Make the pinned image local, once, outside any timed budget. A cold
+   * `docker run` would otherwise spend the per-test timeout pulling;
+   * `runTest` passes `--pull=never` so that can never masquerade as a test
+   * failure. A pull that fails or times out refuses loudly: an unusable image
+   * is an infrastructure failure, not a score-0 verdict for every attempt.
+   */
+  async prepare(image: string): Promise<void> {
+    const inspect = Bun.spawn([this.#dockerBin, "image", "inspect", image], {
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    if ((await inspect.exited) === 0) return;
+
+    const pull = Bun.spawn([this.#dockerBin, "pull", image], {
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const stderrText = new Response(pull.stderr).text().catch(() => "");
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      pull.kill("SIGKILL");
+    }, this.#pullTimeoutMs);
+    const exitCode = await pull.exited;
+    clearTimeout(timer);
+    if (timedOut) {
+      throw new Error(
+        `docker pull ${image} exceeded ${this.#pullTimeoutMs}ms — pre-pull the pinned verifier image (ADR-0005) and retry`,
+      );
+    }
+    if (exitCode !== 0) {
+      throw new Error(`docker pull ${image} failed (exit ${exitCode}): ${tail(await stderrText)}`);
+    }
   }
 
   async runTest(run: CodeTestRun): Promise<CodeTestResult> {
@@ -56,13 +95,19 @@ export class DockerCodeTestRunner implements CodeTestRunner {
     if (run.networkOff) {
       args.push("--network=none");
     }
-    args.push(run.image, "python", "-");
+    // The image is prepared up front — see `prepare`. Pulling here would eat
+    // the per-test budget and hide a missing image behind test failures.
+    args.push("--pull=never", run.image, "python", "-");
 
     const proc = Bun.spawn(args, {
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
     });
+    // Drain both pipes from the start: reading only after exit can block on a
+    // pipe still held open by a killed client's descendants.
+    const stdoutText = new Response(proc.stdout).text().catch(() => "");
+    const stderrText = new Response(proc.stderr).text().catch(() => "");
 
     let timedOut = false;
     const timer = setTimeout(() => {
@@ -75,13 +120,14 @@ export class DockerCodeTestRunner implements CodeTestRunner {
       proc.stdin.write(run.script);
       proc.stdin.end();
       const exitCode = await proc.exited;
-      const stdout = await new Response(proc.stdout).text();
-      const stderr = await new Response(proc.stderr).text();
       clearTimeout(timer);
-
       if (timedOut) {
+        // Do not await the stream reads: a killed `docker run` can leave its
+        // pipes open for the rest of an in-flight image pull (observed: a 2s
+        // budget returning after 118s). The verdict is already decided.
         return { outcome: "timeout", message: `per-test timeout exceeded (${run.timeoutMs}ms)` };
       }
+      const [stdout, stderr] = await Promise.all([stdoutText, stderrText]);
       if (exitCode !== 0) {
         return {
           outcome: "error",

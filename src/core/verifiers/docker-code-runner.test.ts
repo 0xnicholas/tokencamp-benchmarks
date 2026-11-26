@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { VERIFIER_PARAMS, type CodegenInstance } from "../datasets";
 import { buildDriverScript, DockerCodeTestRunner } from "./docker-code-runner";
 import { extractCode } from "./mbpp-unit-tests";
@@ -156,4 +160,96 @@ describe("DockerCodeTestRunner (integration)", () => {
     },
     30_000,
   );
+});
+
+// Hermetic path — a fake `docker` binary exercises the process/pipe/timeout
+// handling without Docker or a network.
+let fakeDir = "";
+
+beforeAll(async () => {
+  fakeDir = await mkdtemp(join(tmpdir(), "fake-docker-"));
+});
+
+afterAll(async () => {
+  if (fakeDir !== "") await rm(fakeDir, { recursive: true, force: true });
+});
+
+async function fakeDocker(
+  name: string,
+  body: (logPath: string) => string,
+): Promise<{ bin: string; log: string }> {
+  const bin = join(fakeDir, `${name}.sh`);
+  const log = join(fakeDir, `${name}.log`);
+  await writeFile(bin, `#!/bin/sh\n${body(log)}\n`, "utf8");
+  await chmod(bin, 0o755);
+  return { bin, log };
+}
+
+const callsOf = async (logPath: string): Promise<string[]> =>
+  existsSync(logPath) ? (await readFile(logPath, "utf8")).trim().split("\n").filter(Boolean) : [];
+
+describe("DockerCodeTestRunner (fake docker binary)", () => {
+  test("prepare pulls a missing image and inspects a present one", async () => {
+    const missing = await fakeDocker(
+      "prepare-missing",
+      (log) => `echo "$*" >> "${log}"\n[ "$1" = "image" ] && exit 1\nexit 0`,
+    );
+    await new DockerCodeTestRunner(missing.bin).prepare("python:3.12-slim");
+    expect(await callsOf(missing.log)).toEqual([
+      "image inspect python:3.12-slim",
+      "pull python:3.12-slim",
+    ]);
+
+    const present = await fakeDocker("prepare-present", (log) => `echo "$*" >> "${log}"\nexit 0`);
+    await new DockerCodeTestRunner(present.bin).prepare("python:3.12-slim");
+    expect(await callsOf(present.log)).toEqual(["image inspect python:3.12-slim"]);
+  });
+
+  test("prepare refuses loudly when the image cannot be pulled", async () => {
+    const broken = await fakeDocker(
+      "prepare-broken",
+      () => `[ "$1" = "image" ] && exit 1\necho "manifest unknown" >&2\nexit 1`,
+    );
+    await expect(new DockerCodeTestRunner(broken.bin).prepare("python:3.12-slim")).rejects.toThrow(
+      /docker pull python:3\.12-slim failed.*manifest unknown/s,
+    );
+  });
+
+  test("runTest never pulls: the prepared image is used as-is", async () => {
+    const fake = await fakeDocker(
+      "run-args",
+      (log) =>
+        `echo "$*" >> "${log}"\nif [ "$1" = "kill" ]; then exit 0; fi\necho '{"outcome": "passed"}'`,
+    );
+    const result = await new DockerCodeTestRunner(fake.bin).runTest({
+      script: "print(1)",
+      image: "python:3.12-slim",
+      networkOff: true,
+      timeoutMs: 5_000,
+    });
+    expect(result).toEqual({ outcome: "passed", message: null });
+    const run = (await callsOf(fake.log)).find((line) => line.startsWith("run "));
+    expect(run).toContain("--pull=never");
+    expect(run).toContain("--network=none");
+  });
+
+  test("a timeout returns at the budget, not when the pipes finally close", async () => {
+    // Reproduces the real hang: the client is killed at the budget, but a
+    // descendant still holds stdout open (a killed `docker run` mid-pull did
+    // exactly this — a 2s budget returned after 118s).
+    const fake = await fakeDocker(
+      "timeout-drain",
+      () => `if [ "$1" = "kill" ]; then exit 0; fi\necho '{"outcome": "passed"}'\nsleep 5 &\nwait`,
+    );
+    const started = Date.now();
+    const result = await new DockerCodeTestRunner(fake.bin).runTest({
+      script: "print(1)",
+      image: "python:3.12-slim",
+      networkOff: false,
+      timeoutMs: 300,
+    });
+    const elapsed = Date.now() - started;
+    expect(result.outcome).toBe("timeout");
+    expect(elapsed).toBeLessThan(3_000);
+  });
 });

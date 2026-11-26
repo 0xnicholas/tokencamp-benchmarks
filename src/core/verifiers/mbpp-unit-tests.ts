@@ -28,6 +28,14 @@ export interface CodeTestRun {
 
 /** How hidden tests execute — the seam between the verifier and Docker. */
 export interface CodeTestRunner {
+  /**
+   * Make the pinned image local before any timed test runs (MBPP only). The
+   * per-test and per-submission budgets must not pay for infrastructure: a
+   * cold `docker run` spends its whole 10s timeout pulling `python:3.12-slim`
+   * and scores correct code as three timeouts. Optional — in-memory runners
+   * need nothing.
+   */
+  readonly prepare?: (image: string) => Promise<void>;
   readonly runTest: (run: CodeTestRun) => Promise<CodeTestResult>;
 }
 
@@ -98,6 +106,10 @@ export async function verifyMbppUnitTests(
   const params = instance.verifier.params as unknown as MbppVerifierParams;
   const tests = instance.expected_outcome.tests;
   const setup = instance.initial_state.test_setup_code;
+
+  // Image preflight, outside the submission budget: pulling the pinned image
+  // is infrastructure, not part of any test's 10s (ADR-0005 amendment).
+  await runner.prepare?.(params.image);
 
   const deadline = Date.now() + params.total_timeout_s * 1000;
   const perTest: MbppTestResult[] = [];
