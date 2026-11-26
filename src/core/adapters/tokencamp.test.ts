@@ -203,10 +203,29 @@ describe("TokencampResolver.generate happy path", () => {
     expect(result.latencyMs).toBeGreaterThanOrEqual(0);
   });
 
-  test("falls back to the body id for the generation id when no header exists", async () => {
-    const { resolver } = setup([
+  test("uses x-request-id as the generation id when the tokencamp header is absent (ADR-0053 §1)", async () => {
+    // The live gateway sends no `x-tokencamp-generation-id`; the generation id
+    // is the request id, so settle must key on `x-request-id` — not on the body
+    // `id`, which is the upstream provider's response id.
+    const { resolver, rows } = setup([
       () =>
         Promise.resolve(completionResponse(completionBody(), { "x-tokencamp-generation-id": "" })),
+      () => Promise.resolve(jsonResponse(SETTLE_BODY)),
+    ]);
+    const result = await resolver.generate(makeCall());
+    expect(result.providerResponseId).toBe("req-1");
+    expect(rows[0]!.rawCalls[0]!.generationId).toBe("req-1");
+  });
+
+  test("falls back to the body id only when neither generation header nor request id exists", async () => {
+    const { resolver } = setup([
+      () =>
+        Promise.resolve(
+          completionResponse(completionBody(), {
+            "x-tokencamp-generation-id": "",
+            "x-request-id": "",
+          }),
+        ),
       () => Promise.resolve(jsonResponse(SETTLE_BODY)),
     ]);
     const result = await resolver.generate(makeCall());
@@ -620,10 +639,25 @@ describe("TokencampResolver settle reconciliation", () => {
     expect(rows[0]!.rawCalls[0]!.settledGeneration).toBeNull();
   });
 
-  test("falls back to the body id for the settle URL when no generation header exists", async () => {
+  test("settles on the request id when the gateway sends no tokencamp generation header", async () => {
     const { resolver, calls } = setup([
       () =>
         Promise.resolve(completionResponse(completionBody(), { "x-tokencamp-generation-id": "" })),
+      () => Promise.resolve(jsonResponse(SETTLE_BODY)),
+    ]);
+    await resolver.generate(makeCall());
+    expect(calls[1]!.url).toBe("https://gateway.test/v1/generation/req-1");
+  });
+
+  test("falls back to the body id for the settle URL when neither id is present", async () => {
+    const { resolver, calls } = setup([
+      () =>
+        Promise.resolve(
+          completionResponse(completionBody(), {
+            "x-tokencamp-generation-id": "",
+            "x-request-id": "",
+          }),
+        ),
       () => Promise.resolve(jsonResponse(SETTLE_BODY)),
     ]);
     await resolver.generate(makeCall());

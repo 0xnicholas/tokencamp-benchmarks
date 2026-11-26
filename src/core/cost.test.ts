@@ -63,6 +63,26 @@ describe("extractSettledCostUsd", () => {
     ["nested data → billing container", { data: { billing: { micro_usd: 1000 } } }, 0.001],
     ["cost object with usd inside", { cost: { usd: 0.5 } }, 0.5],
     ["total_cost_usd alias", { total_cost_usd: 3.5 }, 3.5],
+    // The live gateway's record (ADR-0053 §2): flat `cost` in USD, captured
+    // from GET /v1/generation/{request id} on 2026-11-26.
+    [
+      "live generation record",
+      {
+        id: "3a02cce8-881e-4bf1-ac92-18f2bed93f52",
+        model: "minimax/minimax-m3",
+        created_at: "2026-11-26T12:06:26.326633Z",
+        latency_ms: 1537,
+        usage: {
+          prompt_tokens: 199,
+          completion_tokens: 1,
+          total_tokens: 200,
+          cache_read_tokens: 128,
+          cache_write_tokens: 0,
+        },
+        cost: 0.000001,
+      },
+      0.000001,
+    ],
   ])("reads %s", (_name, record, expected) => {
     expect(extractSettledCostUsd(record)).toBeCloseTo(expected, 12);
   });

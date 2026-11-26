@@ -252,8 +252,9 @@ export class TokencampResolver implements GenerationResolver {
 
   /**
    * The authoritative settle fetch (ADR-0004): GET /v1/generation/{id} returns
-   * the customer-paid cost, latency, and served model. Non-fatal on failure —
-   * the cost module (#13) can refetch later using the captured generation id.
+   * the customer-paid cost, latency, and served model. The id is the request id
+   * (ADR-0053 §1) — `x-request-id` on the completion response. Non-fatal on
+   * failure: the cost module (#13) can refetch later using the captured id.
    */
   async fetchGeneration(generationId: string): Promise<unknown | null> {
     try {
@@ -448,8 +449,14 @@ export class TokencampResolver implements GenerationResolver {
     const toolCalls = normalizeToolCalls(parsed);
     const usage = normalizeUsage(parsed.usage);
     const headerGenerationId = headerOr(response.headers, "x-tokencamp-generation-id");
+    // Generation id ≡ request id (ADR-0053 §1): the gateway sends no
+    // `x-tokencamp-generation-id`, only `x-request-id`, so the request id is
+    // the settle key. The body `id` is the upstream provider's response id and
+    // is kept as a last-resort fallback only — using it 404s against the
+    // gateway's `/v1/generation/{id}` (verified live 2026-11-26).
     const generationId =
       headerGenerationId ??
+      xRequestId ??
       (typeof parsed.id === "string" && parsed.id.length > 0 ? parsed.id : null);
     const settledGeneration =
       generationId !== null && !call.signal.aborted

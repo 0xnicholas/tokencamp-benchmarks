@@ -17,6 +17,9 @@ const USD_FIELD_KEYS = [
   "usdCost",
   "price_usd",
   "priceUsd",
+  // The live gateway's flat `cost` (USD, ADR-0053 §2) — last so the explicit
+  // *_usd aliases win when a record carries both.
+  "cost",
 ] as const;
 
 const MICRO_USD_FIELD_KEYS = ["micro_usd", "microUsd", "cost_micro_usd", "costMicroUsd"] as const;
@@ -87,9 +90,12 @@ function searchUsd(obj: Record<string, unknown>): number | null {
 
 /**
  * Extracts the customer-paid cost (USD) from a `GET /v1/generation/{id}` settle
- * record (ADR-0004/0006). Tolerant of key casing and one level of wrapping;
- * the live record shape is an unverified wire assumption (map fog) — null here
- * flags the attempt "missing" rather than guessing a cost.
+ * record (ADR-0004/0006), tolerant of key casing and one level of wrapping.
+ * Verified live shape (2026-11-26, ADR-0053 §2):
+ * `{ id, model, created_at, latency_ms, usage { prompt_tokens, completion_tokens,
+ * total_tokens, cache_read_tokens, cache_write_tokens }, cost }` — `cost` is the
+ * customer-paid USD amount, already in dollars. Null here flags the attempt
+ * "missing" rather than guessing a cost.
  */
 export function extractSettledCostUsd(settledGeneration: unknown): number | null {
   if (settledGeneration === null || typeof settledGeneration !== "object") {
