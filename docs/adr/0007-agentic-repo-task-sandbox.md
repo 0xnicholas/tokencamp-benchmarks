@@ -37,3 +37,7 @@ The agentic repo task runs inside a Docker sandbox built from SWE-bench's offici
 - The resolver ticket gains the `tools`/`toolCalls` seam; the cost-module ticket pins the machine rate, the `toolCalls` block, and the overhead exclusions; the dataset-freeze ticket vendors image tag+digest, `test_patch`, F2P/P2P lists, and the pinned verifier params; the evaluation-engine ticket consumes the sandbox driver's per-test results.
 - GLOSSARY: Attempt redefined (one outcome-producing evaluation); Agent Loop, Sandbox, Tool Call, Turn added.
 - Map fog: CI runners must support Docker with a configurable registry mirror; agentic loop-vs-single-shot comparison runs noted post-v1.
+
+## Amendment (2026-11-27, evaluation-engine build #16)
+
+The per-test result shape the `swebench_test_suite` verifier consumes (ADR-0005) is pinned in `src/core/verifiers/swebench-test-suite.ts`: `SwebenchTestResults { failToPass, passToPass }`, each a map of test id → status, with statuses `PASSED | FAILED | ERROR | TIMEOUT`. A test passes iff its status is exactly `PASSED` (SWE-bench `test_passed` semantics — unknown statuses count as failures); a listed test missing from the map counts as failed. The sandbox driver ticket (#18) produces this shape; the verifier owns only the verdict semantics (FULL gate, mean-fraction score, empty-P2P = 1.0 vacuously per the ADR-0005 amendment).

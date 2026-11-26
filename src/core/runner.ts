@@ -1,6 +1,7 @@
 import { AbortRunError, TransportFailedError } from "./errors";
 import { attemptScopeKey } from "./attempts";
 import type {
+  AttemptVerification,
   Benchmark,
   ConfigSnapshot,
   GenerationResolver,
@@ -34,6 +35,8 @@ export interface RunnerInput {
   readonly budget?: SpendGuard;
   readonly adapterConfig?: AdapterConfig;
   readonly onOutcome?: (row: OutcomeRow) => void;
+  /** Fires after verifyOutcome produces a verdict — the artifact join hook (#16). */
+  readonly onVerification?: (row: OutcomeRow, verification: AttemptVerification) => void;
 }
 
 export interface RunResult {
@@ -149,6 +152,15 @@ export async function runBenchmark(input: RunnerInput): Promise<RunResult> {
     };
     rows.push(row);
     input.onOutcome?.(row);
+    // Verification runs after the outcome is recorded (ADR-0005/0002: rows
+    // append at record time, verdicts join by (instanceId, epoch, attempt) —
+    // the caller resolves the attempt number via its own ledger).
+    if (benchmark.verifyOutcome !== undefined) {
+      const verification = await benchmark.verifyOutcome(unit.instance, outcome);
+      if (verification !== null) {
+        input.onVerification?.(row, verification);
+      }
+    }
   }
 
   let nextUnit = 0;

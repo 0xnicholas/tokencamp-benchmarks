@@ -292,6 +292,18 @@ export interface Benchmark {
   ) => Promise<InstanceOutcome>;
   readonly runLevelScores?: (rows: readonly OutcomeRow[]) => readonly RunLevelScore[];
   readonly primaryScore?: (rows: readonly OutcomeRow[]) => PrimaryScore | undefined;
+  /**
+   * Evaluation Engine hook (ADR-0005, ticket #16): run the Task Type's Verifier
+   * on one attempt outcome. Called for every recorded outcome — including
+   * transport-failed ones, which verify as score 0 / gate fail (ADR-0005's
+   * failure policy: no attempt is ever excluded from scoring). Return null for
+   * benchmarks with no deterministic verifier (model benchmarks). Task
+   * benchmarks delegate to `runVerifier` from core/verifiers.
+   */
+  readonly verifyOutcome?: (
+    instance: BenchmarkInstance,
+    outcome: InstanceOutcome,
+  ) => Promise<AttemptVerification | null>;
 }
 
 export interface RunParams {

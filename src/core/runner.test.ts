@@ -119,6 +119,7 @@ function makeFakeBenchmark(
     meta?: Partial<BenchmarkMeta>;
     instances?: string[];
     runInstance?: Benchmark["runInstance"];
+    verifyOutcome?: Benchmark["verifyOutcome"];
   } = {},
 ): Benchmark {
   const ids = overrides.instances ?? ["one", "two"];
@@ -152,6 +153,7 @@ function makeFakeBenchmark(
           providerResponseId: result.providerResponseId,
         };
       }),
+    ...(overrides.verifyOutcome !== undefined ? { verifyOutcome: overrides.verifyOutcome } : {}),
   };
 }
 
@@ -633,5 +635,111 @@ describe("runBenchmark", () => {
     });
 
     expect(result.configSnapshot.priceTableRef).toBe("prices/prices.json@sha256:" + "a".repeat(64));
+  });
+
+  test("verifyOutcome runs per unit and fires onVerification with the row (ADR-0005)", async () => {
+    const fake = makeFakeResolver();
+    const verified: Array<{ instanceId: string; epoch: number; output: string | null }> = [];
+    const events: Array<{ instanceId: string; epoch: number; gate: boolean; score: number }> = [];
+    const benchmark = makeFakeBenchmark({
+      verifyOutcome: async (instance, outcome) => {
+        verified.push({ instanceId: instance.id, epoch: 0, output: outcome.content });
+        return {
+          verifier: "mbpp_unit_tests",
+          gate: false,
+          score: 0,
+          detail: { outcome: "scored" },
+        };
+      },
+    });
+
+    const result = await runBenchmark({
+      benchmark,
+      resolver: fake.resolver,
+      model: "zhipu/glm-5.3",
+      runId: "run-1",
+      epochs: 2,
+      onVerification: (row, verification) => {
+        events.push({
+          instanceId: row.instanceId,
+          epoch: row.epoch,
+          gate: verification.gate,
+          score: verification.score,
+        });
+      },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(verified).toHaveLength(4); // 2 instances × 2 epochs
+    expect(verified.every((entry) => entry.output !== null)).toBe(true);
+    expect(events).toHaveLength(4);
+    expect(events.every((event) => event.gate === false && event.score === 0)).toBe(true);
+  });
+
+  test("transport-failed outcomes are verified too — score 0, never dropped (ADR-0005)", async () => {
+    const fake = makeFakeResolver({ failFor: () => "transport" });
+    const outputs: Array<string | null> = [];
+    const benchmark = makeFakeBenchmark({
+      verifyOutcome: async (_instance, outcome) => {
+        outputs.push(outcome.content);
+        return {
+          verifier: "mbpp_unit_tests",
+          gate: false,
+          score: 0,
+          detail: { outcome: outcome.status },
+        };
+      },
+    });
+
+    const events: string[] = [];
+    const result = await runBenchmark({
+      benchmark,
+      resolver: fake.resolver,
+      model: "zhipu/glm-5.3",
+      runId: "run-1",
+      epochs: 1,
+      onVerification: (row, verification) => {
+        events.push(`${row.instanceId}:${(verification.detail as { outcome: string }).outcome}`);
+      },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(outputs.every((output) => output === null)).toBe(true);
+    expect(events).toEqual(["one:transport-failed", "two:transport-failed"]);
+  });
+
+  test("benchmarks without verifyOutcome produce no verification events", async () => {
+    const fake = makeFakeResolver();
+    const benchmark = makeFakeBenchmark();
+    let fired = 0;
+    const result = await runBenchmark({
+      benchmark,
+      resolver: fake.resolver,
+      model: "zhipu/glm-5.3",
+      runId: "run-1",
+      onVerification: () => {
+        fired++;
+      },
+    });
+    expect(result.status).toBe("completed");
+    expect(fired).toBe(0);
+  });
+
+  test("verifyOutcome returning null (unverifiable) fires no event", async () => {
+    const fake = makeFakeResolver();
+    const benchmark = makeFakeBenchmark({
+      verifyOutcome: async () => null,
+    });
+    let fired = 0;
+    await runBenchmark({
+      benchmark,
+      resolver: fake.resolver,
+      model: "zhipu/glm-5.3",
+      runId: "run-1",
+      onVerification: () => {
+        fired++;
+      },
+    });
+    expect(fired).toBe(0);
   });
 });

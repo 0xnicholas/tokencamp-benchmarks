@@ -3,6 +3,7 @@ import { TokencampResolver } from "./core/adapters/tokencamp";
 import { AttemptLedger } from "./core/attempts";
 import { RunBudget } from "./core/budget";
 import { RunArtifactStore, recordAttempt } from "./core/artifacts";
+import { VerificationRecorder } from "./core/verifiers/recorder";
 import { loadPriceTable, type PriceTable } from "./core/prices";
 import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
 import { runBenchmark } from "./core/runner";
@@ -291,12 +292,18 @@ async function run(args: CliArgs): Promise<number> {
     }
   }
 
+  // The Evaluation Engine's verdict join: resolves (instanceId, epoch,
+  // attempt) from recorded rows and writes through appendVerification.
+  const recorder = new VerificationRecorder(store);
   const ledger = new AttemptLedger({
     // One pricing path, two sinks: artifacts when configured, and the spend
     // guard always — `--max-spend-usd` must bite even on a run that writes no
     // results (ADR-0006). In-flight attempts finish; only new ones are refused.
     onAttempt: (record) => {
-      recordAttempt({ store, priceTable, budget }, record);
+      const row = recordAttempt({ store, priceTable, budget }, record);
+      // Verdicts join onto recorded rows — the recorder resolves the attempt
+      // number (last recorded per (instanceId, epoch), ADR-0002 amendment).
+      recorder.noteRecorded(row);
     },
   });
 
@@ -327,6 +334,12 @@ async function run(args: CliArgs): Promise<number> {
     budget: budget ?? undefined,
     gitSha: resolveGitSha(),
     onOutcome: printOutcome,
+    onVerification: (row, verification) => {
+      recorder.record(row, verification);
+      console.error(
+        `verified ${row.instanceId} epoch=${row.epoch}: ${verification.gate ? "GATE PASS" : "gate fail"} score=${verification.score.toFixed(2)}`,
+      );
+    },
   });
 
   if (store !== null) {
