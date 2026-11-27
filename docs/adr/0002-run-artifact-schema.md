@@ -14,3 +14,9 @@ Two clarifications from implementing the artifact store:
 - **Verification layout**: attempt rows append to `results.jsonl` the moment they are recorded (crash-safety, cost complete) — but verification runs after recording. Verdicts therefore live in a second append-only stream, `verifications.jsonl` (lines of `{instanceId, epoch, attempt, verification}`), joined onto rows by `(instanceId, epoch, attempt)` at read time; the attempt row's `verification` field (ADR-0005) is satisfied on disk and in memory. The Evaluation Engine writes verdicts through `RunArtifactStore.appendVerification`.
 
 **Consequences**: this schema is the input contract for the Task Economics Report prototype (#8) and for the Benchmarks API (fog). Accuracy aggregation is fixed in ADR-0005 and CPET is #9's; `summary.json`'s assembler stays pluggable.
+
+## Amendment (2026-11-27, model-layer score seam, slice #28 of #20)
+
+`summary.json` gains a nullable **`scores`** block — `{primary: {value, weight} | null, runLevel: [{name, metrics}]}` — holding the model layer's run-level scores (overall accuracy, per-category accuracy; pass@k joins it with the HumanEval slice). `RunArtifactStore.writeSummary(scores)` writes it from the benchmark's `runLevelScores`/`primaryScore` hooks, computed over **every stored row** through `core/scores.ts`, so a resumed run's summary covers the attempts it resumed from rather than only the slice it re-ran.
+
+Task-layer quality stays where it was (`quality`/`configs`, ADR-0005): a Model Benchmark has no Quality Gate, no Effective Task and no CPET (GLOSSARY keeps those task-layer), so `verifyOutcome` stays null for model benchmarks and the two aggregates are never merged. The block is additive; `format_version` stays 1.

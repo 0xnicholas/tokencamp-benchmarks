@@ -1,5 +1,6 @@
 import { AbortRunError, ContextOverflowError, TransportFailedError } from "./errors";
 import { attemptScopeKey } from "./attempts";
+import { computeRunScores } from "./scores";
 import type {
   AttemptVerification,
   Benchmark,
@@ -8,6 +9,8 @@ import type {
   InstanceContext,
   InstanceOutcome,
   OutcomeRow,
+  RunScores,
+  ScoredRow,
   SpendGuard,
 } from "./types";
 
@@ -44,6 +47,12 @@ export interface RunResult {
   readonly configSnapshot: ConfigSnapshot;
   readonly rows: readonly OutcomeRow[];
   readonly status: "completed" | "aborted" | "budget-reached";
+  /**
+   * The benchmark's run-level scores over the rows this invocation ran, or null
+   * when it declares no scoring hooks. `summary.json` holds the run-level
+   * scores over every stored row (resume-safe) — see `core/scores.ts`.
+   */
+  readonly scores: RunScores | null;
   /** Units skipped on resume because their (instance, epoch) already has rows. */
   readonly skippedCompleted: number;
   /** Units refused because the spend guard tripped before they could start. */
@@ -206,6 +215,13 @@ export async function runBenchmark(input: RunnerInput): Promise<RunResult> {
   const workerCount = Math.min(concurrency, scheduled.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
+  const scoredRows: ScoredRow[] = rows.map((row) => ({
+    instanceId: row.instanceId,
+    epoch: row.epoch,
+    content: row.content,
+  }));
+  const scores = computeRunScores(benchmark, scoredRows);
+
   const configSnapshot: ConfigSnapshot = {
     benchmarkId: benchmark.meta.id,
     layer: benchmark.meta.layer,
@@ -230,6 +246,7 @@ export async function runBenchmark(input: RunnerInput): Promise<RunResult> {
     configSnapshot,
     rows,
     status: aborted ? "aborted" : budgetStopped ? "budget-reached" : "completed",
+    scores,
     skippedCompleted,
     budgetRefused: budgetStopped ? scheduled.length - dispatched : 0,
   };

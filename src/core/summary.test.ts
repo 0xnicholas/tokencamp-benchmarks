@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { assembleSummary } from "./summary";
-import type { ArtifactAttemptRow, AttemptCost, AttemptVerification } from "./types";
+import type { ArtifactAttemptRow, AttemptCost, AttemptVerification, RunScores } from "./types";
 
 const cost = (overrides: Partial<AttemptCost> = {}): AttemptCost => ({
   settle: "settled",
@@ -53,13 +53,14 @@ function row(
 
 const OVERHEAD = { verifierExecutionUsd: 0.25, sandboxStartupUsd: 0.05 };
 
-function summarize(rows: readonly ArtifactAttemptRow[]) {
+function summarize(rows: readonly ArtifactAttemptRow[], scores?: RunScores | null) {
   return assembleSummary({
     runId: "run-1",
     configHash: "hash",
     rows,
     overhead: OVERHEAD,
     generatedAt: "2026-11-26T00:00:00Z",
+    ...(scores !== undefined ? { scores } : {}),
   });
 }
 
@@ -259,5 +260,20 @@ describe("assembleSummary — grouping and ledger", () => {
     expect(summary.harnessOverhead.note).toContain("excluded from CPET");
     // CPET uses attempt spend only
     expect(summary.money.cpetUsd).toBeCloseTo(1, 12);
+  });
+});
+
+describe("assembleSummary — run-level scores (model layer)", () => {
+  test("absent by default; carried verbatim when a benchmark declares them", () => {
+    expect(summarize([]).scores).toBeNull();
+
+    const scores: RunScores = {
+      primary: { value: 0.5, weight: 1 },
+      runLevel: [{ name: "gpqa_diamond", metrics: { accuracy: { value: 0.5 } } }],
+    };
+    const summary = summarize([], scores);
+    expect(summary.scores).toEqual(scores);
+    // Model-layer scores never leak into the task-layer quality aggregate.
+    expect(summary.quality).toBeNull();
   });
 });

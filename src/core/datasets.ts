@@ -181,6 +181,98 @@ export type TaskInstance =
   | ExtractionInstance
   | AgenticInstance;
 
+// ---------------------------------------------------------------- model layer
+
+/**
+ * The model layer's datasets (Token Economics) are capability datasets, not
+ * Task Datasets: one frozen prompt-and-answer row per Model Benchmark instance,
+ * under `datasets/model/<benchmark>/instances.jsonl`. They carry no Task Type,
+ * no Verifier and no difficulty tier (GLOSSARY keeps those task-layer), so they
+ * have their own envelope, schema and pins array.
+ */
+export const MODEL_DIR = "model";
+
+export const MODEL_BENCHMARKS = ["gpqa_diamond", "mmlu_pro"] as const;
+
+export type ModelBenchmarkId = (typeof MODEL_BENCHMARKS)[number];
+
+/** GPQA-Diamond: question + the four options in presented order (freeze applies the seeded shuffle). */
+export interface GpqaInput {
+  readonly question: string;
+  readonly options: readonly string[];
+  readonly subdomain: string;
+  readonly record_id: string;
+}
+
+/** The correct option's letter in presented order. */
+export interface GpqaTarget {
+  readonly answer: string;
+}
+
+/** MMLU-Pro: question + its options in presented order (N/A placeholders filtered at freeze). */
+export interface MmluProInput {
+  readonly question: string;
+  readonly options: readonly string[];
+  readonly category: string;
+  readonly source: string;
+  readonly question_id: number;
+}
+
+export interface MmluProTarget {
+  readonly answer: string;
+}
+
+interface ModelInstanceEnvelope<TBenchmark extends ModelBenchmarkId, TInput, TTarget> {
+  readonly id: string;
+  readonly benchmark: TBenchmark;
+  readonly seed: SeedRef;
+  readonly input: TInput;
+  readonly target: TTarget;
+  readonly contamination: ContaminationDisclosure;
+}
+
+export type GpqaInstance = ModelInstanceEnvelope<"gpqa_diamond", GpqaInput, GpqaTarget>;
+export type MmluProInstance = ModelInstanceEnvelope<"mmlu_pro", MmluProInput, MmluProTarget>;
+export type ModelInstance = GpqaInstance | MmluProInstance;
+
+/** One 5-shot CoT example from the MMLU-Pro validation split (per category). */
+export interface MmluProFewShotExample {
+  readonly question: string;
+  readonly options: readonly string[];
+  readonly cot_content: string;
+}
+
+export type MmluProFewShot = Readonly<Record<string, readonly MmluProFewShotExample[]>>;
+
+/** One pinned model-layer dataset file in `datasets/pins.json`. */
+export interface ModelDatasetPin {
+  readonly benchmark: ModelBenchmarkId;
+  readonly seed: string;
+  /**
+   * Where the derived file lives: `datasets/model/<benchmark>/instances.jsonl`
+   * for a vendored seed, `.cache/datasets/model/<benchmark>/instances.jsonl`
+   * for one fetched at run time and never committed (GPQA is gated upstream).
+   */
+  readonly path: string;
+  readonly vendored: boolean;
+  readonly instances: number;
+  readonly sha256: string;
+  readonly license: string;
+  readonly attribution: string;
+  readonly derivation: string;
+  readonly source: DatasetPin["source"];
+  readonly contamination: ContaminationDisclosure;
+  /** The upstream canary string, when the seed embeds one (kept out of the frozen rows). */
+  readonly canary: string | null;
+}
+
+/** A pinned non-instance model-layer asset (the MMLU-Pro few-shot examples). */
+export interface ModelAssetPin {
+  readonly path: string;
+  readonly sha256: string;
+  readonly description: string;
+}
+
 /** One pinned file in `datasets/pins.json`. */
 export interface DatasetPin {
   readonly task_type: TaskType;
@@ -205,6 +297,8 @@ export interface DatasetPins {
   readonly fetch_script: string;
   readonly verifier_params: Readonly<Record<VerifierName, Readonly<Record<string, unknown>>>>;
   readonly datasets: readonly DatasetPin[];
+  readonly model_datasets: readonly ModelDatasetPin[];
+  readonly model_assets: readonly ModelAssetPin[];
   readonly agentic_images: {
     readonly digest_status: "pinned" | "unpinned";
     readonly note: string;
@@ -223,6 +317,20 @@ export function datasetDir(root = "datasets"): string {
  * Parse one `instances.jsonl` file. Blank lines are rejected: a frozen dataset
  * is machine-written, so a blank line means a broken freeze, not a quirk.
  */
+export function parseModelInstanceFile(text: string): ModelInstance[] {
+  const lines = text.split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  return lines.map((line) => JSON.parse(line) as ModelInstance);
+}
+
+export function loadModelInstanceFile(path: string): ModelInstance[] {
+  return parseModelInstanceFile(readFileSync(path, "utf8"));
+}
+
+export function loadMmluProFewShot(path = "datasets/model/mmlu_pro/few-shot.json"): MmluProFewShot {
+  return JSON.parse(readFileSync(path, "utf8")) as MmluProFewShot;
+}
+
 export function parseInstanceFile(text: string): TaskInstance[] {
   const lines = text.split("\n");
   if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
@@ -438,6 +546,99 @@ export function validateInstance(value: unknown): string[] {
   return errors;
 }
 
+const isAnswerLetter = (value: unknown, options: number): boolean =>
+  typeof value === "string" && value.length === 1 && "ABCDEFGHIJ".slice(0, options).includes(value);
+
+/**
+ * Validate one Model Instance against its benchmark's envelope. Returns
+ * human-readable errors (empty = valid). Model rows carry no verifier and no
+ * difficulty: scoring is the benchmark's run-level job, not a task verdict.
+ */
+export function validateModelInstance(value: unknown): string[] {
+  const errors: string[] = [];
+  if (!isRecord(value)) return ["instance: expected an object"];
+
+  if (!nonEmptyString(value["id"])) errors.push("id: expected a non-empty string");
+
+  const benchmark = value["benchmark"];
+  if (!MODEL_BENCHMARKS.includes(benchmark as ModelBenchmarkId)) {
+    return [...errors, `benchmark: expected one of ${MODEL_BENCHMARKS.join(", ")}`];
+  }
+
+  const seed = value["seed"];
+  if (!isRecord(seed)) {
+    errors.push("seed: expected an object");
+  } else {
+    for (const field of ["name", "version", "license", "source_url"] as const) {
+      if (!nonEmptyString(seed[field])) errors.push(`seed.${field}: expected a non-empty string`);
+    }
+  }
+
+  const contamination = value["contamination"];
+  if (!isRecord(contamination)) {
+    errors.push("contamination: expected an object");
+  } else {
+    if (contamination["disclosed"] !== true) errors.push("contamination.disclosed: must be true");
+    if (!nonEmptyString(contamination["notes"])) {
+      errors.push("contamination.notes: expected a note");
+    }
+  }
+
+  const input = value["input"];
+  const target = value["target"];
+  if (!isRecord(input)) errors.push("input: expected an object");
+  if (!isRecord(target)) errors.push("target: expected an object");
+  if (!isRecord(input) || !isRecord(target)) return errors;
+
+  if (!nonEmptyString(input["question"])) {
+    errors.push("input.question: expected the question text");
+  }
+  const options = input["options"];
+  if (!Array.isArray(options) || options.length < 2) {
+    errors.push("input.options: expected at least two options");
+    return errors;
+  }
+  options.forEach((option: unknown, index: number) => {
+    if (!nonEmptyString(option))
+      errors.push(`input.options[${index}]: expected a non-empty string`);
+  });
+
+  if (benchmark === "gpqa_diamond") {
+    if (options.length !== 4) {
+      errors.push("input.options: GPQA-Diamond carries exactly 4 options");
+    }
+    if (!nonEmptyString(input["subdomain"])) {
+      errors.push("input.subdomain: expected the GPQA subdomain");
+    }
+    if (!nonEmptyString(input["record_id"])) {
+      errors.push("input.record_id: expected the upstream record id");
+    }
+    if (!isAnswerLetter(target["answer"], options.length)) {
+      errors.push("target.answer: expected the correct option's letter (A–D)");
+    }
+  }
+
+  if (benchmark === "mmlu_pro") {
+    if (options.length > 10) {
+      errors.push("input.options: MMLU-Pro carries at most 10 options");
+    }
+    if (!nonEmptyString(input["category"])) {
+      errors.push("input.category: expected the MMLU-Pro category");
+    }
+    if (!nonEmptyString(input["source"])) {
+      errors.push("input.source: expected the upstream src tag");
+    }
+    if (typeof input["question_id"] !== "number" || !Number.isInteger(input["question_id"])) {
+      errors.push("input.question_id: expected an integer");
+    }
+    if (!isAnswerLetter(target["answer"], options.length)) {
+      errors.push("target.answer: expected a letter within the option range");
+    }
+  }
+
+  return errors;
+}
+
 export interface DatasetFileReport {
   readonly path: string;
   readonly taskType: TaskType | null;
@@ -486,13 +687,198 @@ export function instanceFiles(root = "datasets"): string[] {
   const walk = (dir: string): void => {
     for (const entry of readdirSync(dir)) {
       const path = join(dir, entry);
-      if (statSync(path).isDirectory()) walk(path);
-      else if (entry === "instances.jsonl") found.push(path);
+      if (statSync(path).isDirectory()) {
+        // datasets/model is the model layer's tree (modelInstanceFiles), not a Task Type.
+        if (dir === root && entry === MODEL_DIR) continue;
+        walk(path);
+      } else if (entry === "instances.jsonl") {
+        found.push(path);
+      }
     }
   };
   if (!existsSync(root)) return found;
   walk(root);
   return found.sort();
+}
+
+/** The model layer's frozen instance files (`datasets/model/<benchmark>/instances.jsonl`). */
+export function modelInstanceFiles(root = "datasets"): string[] {
+  const modelRoot = join(root, MODEL_DIR);
+  const found: string[] = [];
+  const walk = (dir: string): void => {
+    for (const entry of readdirSync(dir)) {
+      const path = join(dir, entry);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (entry === "instances.jsonl") found.push(path);
+    }
+  };
+  if (!existsSync(modelRoot)) return found;
+  walk(modelRoot);
+  return found.sort();
+}
+
+/** Directory segment for a model benchmark: `datasets/model/<benchmark>/`. */
+export function modelBenchmarkFromPath(relativePath: string): ModelBenchmarkId | null {
+  const segments = relativePath.split("/");
+  if (segments[0] !== MODEL_DIR || segments.length < 3) return null;
+  const candidate = segments[1];
+  return MODEL_BENCHMARKS.includes(candidate as ModelBenchmarkId)
+    ? (candidate as ModelBenchmarkId)
+    : null;
+}
+
+export interface ModelDatasetFileReport {
+  readonly path: string;
+  readonly benchmark: ModelBenchmarkId | null;
+  readonly instances: number;
+  readonly sha256: string;
+  readonly errors: readonly string[];
+}
+
+/** Validate one model-layer `instances.jsonl` file: envelope, ids, and benchmark placement. */
+export function validateModelInstanceFile(path: string, root = "datasets"): ModelDatasetFileReport {
+  const text = readFileSync(path, "utf8");
+  const relativePath = relative(root, path).split("\\").join("/");
+  const benchmark = modelBenchmarkFromPath(relativePath);
+  const errors: string[] = [];
+  let instances: ModelInstance[] = [];
+  try {
+    instances = parseModelInstanceFile(text);
+  } catch (error) {
+    errors.push(`parse: ${(error as Error).message}`);
+  }
+  if (benchmark === null) {
+    errors.push(`path: expected datasets/${MODEL_DIR}/<benchmark>/instances.jsonl`);
+  }
+  if (instances.length === 0) errors.push("instances: expected at least one line");
+
+  const seen = new Set<string>();
+  instances.forEach((instance, line) => {
+    for (const error of validateModelInstance(instance)) errors.push(`line ${line + 1}: ${error}`);
+    if (seen.has(instance.id)) errors.push(`line ${line + 1}: duplicate id ${instance.id}`);
+    seen.add(instance.id);
+    if (benchmark !== null && instance.benchmark !== benchmark) {
+      errors.push(`line ${line + 1}: benchmark ${instance.benchmark} does not match directory`);
+    }
+  });
+
+  return {
+    path: relativePath,
+    benchmark,
+    instances: instances.length,
+    sha256: sha256Hex(text),
+    errors,
+  };
+}
+
+/**
+ * The model layer's CI gate: every vendored model instance file validates and
+ * matches its pin; every non-vendored (fetched-at-run-time) pin is checked
+ * against its cache file when that file is present, and skipped when it is not
+ * (a cold checkout has no gated fetch). Pinned non-instance assets (the
+ * MMLU-Pro few-shot examples) must match their sha256. Returns errors.
+ */
+export function validateModelDatasetTree(root = "datasets", pins: DatasetPins | null): string[] {
+  const errors: string[] = [];
+  const modelPins = pins?.model_datasets ?? [];
+  if (modelPins.length === 0) return [`${root}/pins.json: model_datasets is empty`];
+  if (!existsSync(join(root, "schema", "model-instance.schema.json"))) {
+    errors.push(`${root}/schema/model-instance.schema.json: missing`);
+  }
+
+  const vendoredPins = new Map<string, ModelDatasetPin>();
+  for (const pin of modelPins) {
+    if (pin.vendored) vendoredPins.set(pin.path, pin);
+  }
+
+  // Vendored pins must match a file on disk, byte for byte.
+  for (const file of modelInstanceFiles(root)) {
+    const report = validateModelInstanceFile(file, root);
+    const datasetPath = `${root}/${report.path}`;
+    for (const error of report.errors) errors.push(`${report.path}: ${error}`);
+    const pin = vendoredPins.get(datasetPath);
+    if (!pin) {
+      errors.push(`${report.path}: missing from pins.json model_datasets`);
+      continue;
+    }
+    checkModelPin(pin, report, errors);
+  }
+  const onDisk = new Set(
+    modelInstanceFiles(root).map((file) => `${root}/${relative(root, file).split("\\").join("/")}`),
+  );
+  for (const path of vendoredPins.keys()) {
+    if (!onDisk.has(path)) errors.push(`${path}: pinned as vendored but file is missing`);
+  }
+
+  // Fetched-at-run-time pins are validated only when their cache file exists.
+  for (const pin of modelPins) {
+    if (pin.vendored) continue;
+    if (!existsSync(pin.path)) continue;
+    const text = readFileSync(pin.path, "utf8");
+    let instances: ModelInstance[] = [];
+    try {
+      instances = parseModelInstanceFile(text);
+    } catch (error) {
+      errors.push(`${pin.path}: ${(error as Error).message}`);
+      continue;
+    }
+    checkModelPin(
+      pin,
+      {
+        path: pin.path,
+        benchmark: pin.benchmark,
+        instances: instances.length,
+        sha256: sha256Hex(text),
+        errors: instances.flatMap((instance) => validateModelInstance(instance)),
+      },
+      errors,
+    );
+  }
+
+  for (const asset of pins?.model_assets ?? []) {
+    if (!existsSync(asset.path)) {
+      errors.push(`${asset.path}: pinned in pins.json but file is missing`);
+      continue;
+    }
+    if (sha256Hex(readFileSync(asset.path)) !== asset.sha256) {
+      errors.push(`${asset.path}: sha256 mismatch against pins.json`);
+    }
+    if (!nonEmptyString(asset.description)) errors.push(`${asset.path}: description is required`);
+  }
+
+  return errors;
+}
+
+function checkModelPin(
+  pin: ModelDatasetPin,
+  report: ModelDatasetFileReport,
+  errors: string[],
+): void {
+  if (pin.sha256 !== report.sha256) {
+    errors.push(`${report.path}: sha256 mismatch (pins ${pin.sha256}, file ${report.sha256})`);
+  }
+  if (pin.instances !== report.instances) {
+    errors.push(
+      `${report.path}: instance count mismatch (pins ${pin.instances}, file ${report.instances})`,
+    );
+  }
+  if (report.benchmark !== null && pin.benchmark !== report.benchmark) {
+    errors.push(`${report.path}: pins benchmark ${pin.benchmark} does not match directory`);
+  }
+  for (const error of report.errors) {
+    if (!errors.includes(error)) errors.push(`${report.path}: ${error}`);
+  }
+  if (!nonEmptyString(pin.license)) errors.push(`${report.path}: pins license is required`);
+  if (!nonEmptyString(pin.attribution)) {
+    errors.push(`${report.path}: pins attribution is required`);
+  }
+  if (!nonEmptyString(pin.derivation)) errors.push(`${report.path}: pins derivation is required`);
+  if (pin.contamination?.disclosed !== true) {
+    errors.push(`${report.path}: pins contamination must be disclosed`);
+  }
+  if (pin.canary !== null && typeof pin.canary !== "string") {
+    errors.push(`${report.path}: pins canary must be a string or null`);
+  }
 }
 
 export function loadPins(root = "datasets"): DatasetPins {
@@ -561,6 +947,10 @@ export function validateDatasetTree(root = "datasets"): string[] {
   for (const path of pinned.keys()) {
     if (!onDisk.has(path)) errors.push(`${path}: pinned in pins.json but file is missing`);
   }
+
+  // The model layer's tree is part of the same gate: one command validates the
+  // whole frozen dataset, task and model alike.
+  errors.push(...validateModelDatasetTree(root, pins));
 
   return errors;
 }

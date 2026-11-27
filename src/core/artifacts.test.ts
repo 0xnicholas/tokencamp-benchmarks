@@ -373,6 +373,24 @@ describe("RunArtifactStore.writeSummary", () => {
     expect(second.coverage.attempts).toBe(2);
     await rm(dir, { recursive: true, force: true });
   });
+
+  test("writes the model-layer scores block it is given, and null otherwise", async () => {
+    const { store, dir } = await makeStore();
+    store.appendAttempt(attemptRow({ instanceId: "inst", epoch: 1 }));
+    const summaryPath = path.join(dir, "run-1", "summary.json");
+
+    await store.writeSummary();
+    expect(JSON.parse(await readFile(summaryPath, "utf8")).scores).toBeNull();
+
+    await store.writeSummary({
+      primary: { value: 0.75, weight: 1 },
+      runLevel: [{ name: "mmlu_pro", metrics: { accuracy: { value: 0.75 } } }],
+    });
+    const withScores = JSON.parse(await readFile(summaryPath, "utf8"));
+    expect(withScores.scores.primary).toEqual({ value: 0.75, weight: 1 });
+    expect(withScores.scores.runLevel[0].name).toBe("mmlu_pro");
+    await rm(dir, { recursive: true, force: true });
+  });
 });
 
 describe("computeConfigHash", () => {

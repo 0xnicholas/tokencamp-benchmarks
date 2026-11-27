@@ -1,0 +1,9 @@
+/**
+ * Where each model benchmark's frozen instances live. MMLU-Pro is vendored in
+ * the repo; GPQA is fetched at run time and cached (its upstream dataset is
+ * gated, so the public repo never republishes it — `datasets/pins.json` records
+ * the revision and the derived file's sha256).
+ */
+export const GPQA_DIAMOND_DATASET = ".cache/datasets/model/gpqa_diamond/instances.jsonl";
+export const MMLU_PRO_DATASET = "datasets/model/mmlu_pro/instances.jsonl";
+export const MMLU_PRO_FEW_SHOT = "datasets/model/mmlu_pro/few-shot.json";

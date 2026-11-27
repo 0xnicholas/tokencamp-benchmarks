@@ -7,8 +7,10 @@ import { VerificationRecorder } from "./core/verifiers/recorder";
 import { assertSandboxSpecPriced, loadPriceTable, type PriceTable } from "./core/prices";
 import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
 import { runBenchmark } from "./core/runner";
+import { computeRunScores, scoredRowsFromAttempts } from "./core/scores";
 import { registerAgenticBenchmarks } from "./benchmarks/task/agentic-repo-task";
-import type { GenerationResolver, OutcomeRow } from "./core/types";
+import { registerModelBenchmarks } from "./benchmarks/model/register";
+import type { GenerationResolver, OutcomeRow, RunScores } from "./core/types";
 
 const DEFAULT_PRICE_TABLE_PATH = "prices/prices.json";
 
@@ -415,9 +417,19 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
     },
   });
 
+  // Run-level scores cover every stored row, so a resumed run's summary is not
+  // just the slice it re-ran (core/scores.ts); without an artifact dir the
+  // runner's own scores stand.
+  const scored: RunScores | null =
+    store !== null
+      ? computeRunScores(benchmark, scoredRowsFromAttempts(store.rows()))
+      : result.scores;
   if (store !== null) {
-    await store.writeSummary();
+    await store.writeSummary(scored);
     console.log(`artifacts: ${store.runDir} (manifest.json, results.jsonl, summary.json)`);
+  }
+  if (scored?.primary != null) {
+    console.log(`primary score ${scored.primary.value.toFixed(4)}`);
   }
 
   const okCount = result.rows.filter((row) => row.status === "ok").length;
@@ -465,6 +477,9 @@ registerAgenticBenchmarks({
   ...(runBudget !== null ? { budget: runBudget } : {}),
   ...(Object.keys(cliBudgetOverrides).length > 0 ? { budgets: cliBudgetOverrides } : {}),
 });
+// The model layer's benchmarks (Token Economics) register alongside them, so
+// `--list` shows all of v1's benchmarks in one place.
+registerModelBenchmarks();
 
 if (parsed.args.list) {
   printList();

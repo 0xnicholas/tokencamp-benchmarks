@@ -5,8 +5,10 @@ import { parquetReadObjects } from "hyparquet";
 import { extractText, getDocumentProxy } from "unpdf";
 
 import {
+  MODEL_DIR,
   TASK_TYPE_VERIFIER,
   VERIFIER_PARAMS,
+  loadPins,
   sha256Hex,
   type AgenticInstance,
   type CodegenInstance,
@@ -15,9 +17,15 @@ import {
   type DatasetPin,
   type DatasetPins,
   type ExtractionInstance,
+  type GpqaInstance,
+  type MmluProFewShot,
+  type MmluProInstance,
+  type ModelAssetPin,
+  type ModelDatasetPin,
   type SeedRef,
   type TaskInstance,
 } from "../src/core/datasets";
+import { seededPermutation } from "../src/benchmarks/model/mcq/shuffle";
 import { SYNTHETIC_PER_TEMPLATE, generateSyntheticInstances } from "./seeds/synthetic-extraction";
 
 /**
@@ -40,6 +48,8 @@ const GENERATED_AT = new Date().toISOString();
 const args = new Set(process.argv.slice(2));
 const REFRESH = args.has("--refresh");
 const PIN_DIGESTS = args.has("--pin-digests");
+/** Re-derive only the model layer and merge into the existing pins (no task re-freeze). */
+const MODEL_ONLY = args.has("--model-only");
 const REGISTRY = process.env["SWEBENCH_REGISTRY"] ?? "https://registry-1.docker.io";
 const TOKEN = process.env["GITHUB_TOKEN"] ?? process.env["GH_TOKEN"] ?? null;
 
@@ -178,7 +188,7 @@ async function fetchDrop(): Promise<DropQa[]> {
 }
 
 const EXTRACTBENCH_REPO = "llamaindex/ExtractBench";
-const EXTRACTBENCH_MIRROR = process.env["HF_ENDPOINT"] ?? "https://hf-mirror.com";
+const HF_MIRROR = process.env["HF_ENDPOINT"] ?? "https://hf-mirror.com";
 
 interface ExtractBenchRow {
   readonly id: string;
@@ -192,13 +202,13 @@ interface ExtractBenchRow {
 }
 
 async function fetchExtractBenchRows(): Promise<{ rows: ExtractBenchRow[]; revision: string }> {
-  const apiUrl = `${EXTRACTBENCH_MIRROR}/api/datasets/${EXTRACTBENCH_REPO}`;
+  const apiUrl = `${HF_MIRROR}/api/datasets/${EXTRACTBENCH_REPO}`;
   const meta = (await (await request(apiUrl)).json()) as { sha: string };
   const rows: ExtractBenchRow[] = [];
   // The slice is drawn from the short split only (≤10 pages, cheapest PDF text extraction).
   for (const split of ["short", "medium", "long"]) {
     const text = await fetchText(
-      `${EXTRACTBENCH_MIRROR}/datasets/${EXTRACTBENCH_REPO}/resolve/main/${split}.jsonl`,
+      `${HF_MIRROR}/datasets/${EXTRACTBENCH_REPO}/resolve/main/${split}.jsonl`,
     );
     for (const line of text.split("\n")) {
       if (line.trim().length > 0) rows.push(JSON.parse(line) as ExtractBenchRow);
@@ -224,14 +234,12 @@ interface SweBenchRow {
 }
 
 async function fetchSweBench(): Promise<{ rows: SweBenchRow[]; revision: string }> {
-  const meta = (await (
-    await request(`${EXTRACTBENCH_MIRROR}/api/datasets/${SWE_DATASET}`)
-  ).json()) as {
+  const meta = (await (await request(`${HF_MIRROR}/api/datasets/${SWE_DATASET}`)).json()) as {
     sha: string;
   };
   const bytes = await cachedBytes(
     "swe-bench-lite.parquet",
-    `${EXTRACTBENCH_MIRROR}/datasets/${SWE_DATASET}/resolve/main/${SWE_PARQUET}`,
+    `${HF_MIRROR}/datasets/${SWE_DATASET}/resolve/main/${SWE_PARQUET}`,
   );
   const rows = (await parquetReadObjects({
     file: bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer,
@@ -377,7 +385,7 @@ async function extractBenchText(row: ExtractBenchRow): Promise<string> {
   const slug = row.id.replace(/[^A-Za-z0-9._-]+/g, "_");
   const textPath = cachePath(`extractbench-text/${slug}.txt`);
   if (!REFRESH && existsSync(textPath)) return readFileSync(textPath, "utf8");
-  const pdfUrl = `${EXTRACTBENCH_MIRROR}/datasets/${EXTRACTBENCH_REPO}/resolve/main/${encodeURI(row.pdf)}`;
+  const pdfUrl = `${HF_MIRROR}/datasets/${EXTRACTBENCH_REPO}/resolve/main/${encodeURI(row.pdf)}`;
   const bytes = await cachedBytes(`extractbench/${slug}.pdf`, pdfUrl);
   const pdf = await getDocumentProxy(bytes);
   const { text } = await extractText(pdf, { mergePages: false });
@@ -509,7 +517,7 @@ function verifierFor(taskType: keyof typeof TASK_TYPE_VERIFIER) {
   return { name, params: VERIFIER_PARAMS[name] };
 }
 
-function toLines(instances: readonly TaskInstance[]): string {
+function toLines(instances: readonly unknown[]): string {
   return `${instances.map((instance) => JSON.stringify(instance)).join("\n")}\n`;
 }
 
@@ -715,6 +723,336 @@ function buildSweBench(
   return { all, firstReport };
 }
 
+// ---------------------------------------------------------------- model layer
+
+const GPQA_REPO = "nmayorga7/gpqa_diamond";
+const GPQA_CSV = "gpqa_diamond.csv";
+const MMLU_PRO_REPO = "TIGER-Lab/MMLU-Pro";
+const MMLU_PRO_TEST_PARQUET = "data/test-00000-of-00001.parquet";
+const MMLU_PRO_VALIDATION_PARQUET = "data/validation-00000-of-00001.parquet";
+const MMLU_PRO_FEW_SHOT_PER_CATEGORY = 5;
+
+const MODEL_CONTAMINATION = {
+  gpqa_diamond:
+    "GPQA Diamond (2023) circulates in papers, blog posts and eval harnesses, so some leakage is expected; the upstream canary string is pinned in datasets/pins.json. Disclosed, not mitigated (ADR-0003's policy applied to the model layer).",
+  mmlu_pro:
+    "MMLU-Pro (2024) questions are public, and it is adapted from MMLU and other public sources — less saturated than MMLU, but not uncontaminated. Disclosed, not mitigated.",
+} as const;
+
+async function hfDatasetRevision(repo: string): Promise<string> {
+  const meta = (await (await request(`${HF_MIRROR}/api/datasets/${repo}`)).json()) as {
+    sha: string;
+  };
+  return meta.sha;
+}
+
+/**
+ * Minimal RFC 4180 CSV parser: quoted fields, escaped quotes, embedded commas
+ * and newlines. GPQA's questions contain all of them.
+ */
+export function parseCsv(text: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i]!;
+    if (quoted) {
+      if (char === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          quoted = false;
+        }
+      } else {
+        field += char;
+      }
+      continue;
+    }
+    if (char === '"') {
+      quoted = true;
+    } else if (char === ",") {
+      row.push(field);
+      field = "";
+    } else if (char === "\r") {
+      continue;
+    } else if (char === "\n") {
+      row.push(field);
+      rows.push(row);
+      row = [];
+      field = "";
+    } else {
+      field += char;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    rows.push(row);
+  }
+  return rows;
+}
+
+interface GpqaSeed {
+  readonly rows: readonly Readonly<Record<string, string>>[];
+  readonly revision: string;
+  readonly sourceSha256: string;
+}
+
+async function fetchGpqaDiamond(): Promise<GpqaSeed> {
+  const revision = await hfDatasetRevision(GPQA_REPO);
+  const bytes = await cachedBytes(
+    join(MODEL_DIR, "gpqa_diamond.csv"),
+    `${HF_MIRROR}/datasets/${GPQA_REPO}/resolve/${revision}/${GPQA_CSV}`,
+  );
+  const [header, ...body] = parseCsv(new TextDecoder().decode(bytes));
+  const names = header!;
+  const rows = body
+    .filter((row) => row.length > 1)
+    .map((row) => Object.fromEntries(names.map((name, index) => [name, row[index] ?? ""])));
+  return { rows, revision, sourceSha256: sha256Hex(bytes) };
+}
+
+interface MmluProSeedRow {
+  readonly question_id: number | bigint;
+  readonly question: string;
+  readonly options: readonly string[];
+  readonly answer: string;
+  readonly category: string;
+  readonly src: string;
+  readonly cot_content?: string;
+}
+
+interface MmluProSeed {
+  readonly test: readonly MmluProSeedRow[];
+  readonly validation: readonly MmluProSeedRow[];
+  readonly revision: string;
+  readonly testSha256: string;
+}
+
+async function fetchMmluPro(): Promise<MmluProSeed> {
+  const revision = await hfDatasetRevision(MMLU_PRO_REPO);
+  const readParquet = async (
+    name: string,
+    path: string,
+  ): Promise<{ rows: readonly MmluProSeedRow[]; sha256: string }> => {
+    const bytes = await cachedBytes(
+      join(MODEL_DIR, name),
+      `${HF_MIRROR}/datasets/${MMLU_PRO_REPO}/resolve/${revision}/${path}`,
+    );
+    const rows = (await parquetReadObjects({
+      file: bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      ) as ArrayBuffer,
+    })) as unknown as MmluProSeedRow[];
+    return { rows, sha256: sha256Hex(bytes) };
+  };
+  const test = await readParquet("mmlu-pro-test.parquet", MMLU_PRO_TEST_PARQUET);
+  const validation = await readParquet("mmlu-pro-validation.parquet", MMLU_PRO_VALIDATION_PARQUET);
+  return {
+    test: test.rows,
+    validation: validation.rows,
+    revision,
+    testSha256: test.sha256,
+  };
+}
+
+const GPQA_OPTION_FIELDS = [
+  "Correct Answer",
+  "Incorrect Answer 1",
+  "Incorrect Answer 2",
+  "Incorrect Answer 3",
+] as const;
+const GPQA_CORRECT_ORIGINAL_INDEX = 0;
+const GPQA_CANARY = /^gpqa:[0-9a-f:-]+$/;
+
+function requiredCsv(row: Readonly<Record<string, string>>, field: string): string {
+  const value = row[field];
+  if (value === undefined || value.trim() === "") {
+    throw new Error(`gpqa diamond row is missing "${field}"`);
+  }
+  return value;
+}
+
+/**
+ * GPQA-Diamond in the reference's shape: options [correct, incorrect 1..3],
+ * shuffled by `seededPermutation(4, rowIndex)` — the same function the
+ * reference applies at load time, applied once here so the frozen file carries
+ * the presented order and its target letter.
+ */
+function buildGpqaDiamond(seed: GpqaSeed): GpqaInstance[] {
+  const seedRef: SeedRef = {
+    name: "gpqa-diamond",
+    version: `${GPQA_REPO}@${seed.revision}`,
+    license: "CC-BY-4.0",
+    source_url: `https://huggingface.co/datasets/${GPQA_REPO}/tree/${seed.revision}`,
+  };
+  return seed.rows.map((row, index) => {
+    const original = GPQA_OPTION_FIELDS.map((field) => requiredCsv(row, field));
+    const permutation = seededPermutation(original.length, index);
+    const options = permutation.map((originalIndex) => original[originalIndex]!);
+    const correctPosition = permutation.indexOf(GPQA_CORRECT_ORIGINAL_INDEX);
+    return {
+      id: `gpqa_diamond-${index}`,
+      benchmark: "gpqa_diamond",
+      seed: seedRef,
+      input: {
+        question: requiredCsv(row, "Question"),
+        options,
+        subdomain: requiredCsv(row, "Subdomain"),
+        record_id: requiredCsv(row, "Record ID"),
+      },
+      target: { answer: "ABCD"[correctPosition]! },
+      contamination: { disclosed: true, notes: MODEL_CONTAMINATION.gpqa_diamond },
+    };
+  });
+}
+
+function buildMmluPro(seedRows: readonly MmluProSeedRow[], revision: string): MmluProInstance[] {
+  const seedRef: SeedRef = {
+    name: "mmlu-pro",
+    version: `${MMLU_PRO_REPO}@${revision}`,
+    license: "Apache-2.0",
+    source_url: `https://huggingface.co/datasets/${MMLU_PRO_REPO}/tree/${revision}`,
+  };
+  return seedRows.map((row, index) => {
+    const options = row.options.filter((option) => option !== "N/A");
+    if (!(options.length > "ABCDEFGHIJ".indexOf(row.answer))) {
+      throw new Error(`mmlu-pro row ${index}: answer ${row.answer} is outside its options`);
+    }
+    return {
+      id: `mmlu_pro-${index}`,
+      benchmark: "mmlu_pro",
+      seed: seedRef,
+      input: {
+        question: row.question,
+        options,
+        category: row.category,
+        source: row.src,
+        question_id: Number(row.question_id),
+      },
+      target: { answer: row.answer },
+      contamination: { disclosed: true, notes: MODEL_CONTAMINATION.mmlu_pro },
+    };
+  });
+}
+
+/** The 5-shot CoT examples per category: the validation split's first 5 rows per category. */
+function buildMmluProFewShot(validation: readonly MmluProSeedRow[]): MmluProFewShot {
+  const byCategory: Record<string, { question: string; options: string[]; cot_content: string }[]> =
+    {};
+  for (const row of validation) {
+    const bucket = (byCategory[row.category] ??= []);
+    if (bucket.length >= MMLU_PRO_FEW_SHOT_PER_CATEGORY) continue;
+    bucket.push({
+      question: row.question,
+      options: row.options.filter((option) => option !== "N/A"),
+      cot_content: row.cot_content ?? "",
+    });
+  }
+  return byCategory;
+}
+
+function writeFileWithHash(path: string, text: string): string {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, text);
+  return sha256Hex(text);
+}
+
+/**
+ * Freezes the model layer. MMLU-Pro is vendored under `datasets/model/` (Apache-2.0);
+ * GPQA is written to the gitignored `.cache` only — its upstream dataset is
+ * gated and asks that examples not be republished in plain text, so the public
+ * repo holds nothing but the seeded-shuffle derivation, the pin and the canary.
+ */
+async function buildModelPins(): Promise<{
+  readonly datasets: readonly ModelDatasetPin[];
+  readonly assets: readonly ModelAssetPin[];
+}> {
+  console.log(
+    "→ GPQA-Diamond (nmayorga7/gpqa_diamond mirror, upstream gated → fetched, never vendored)",
+  );
+  const gpqa = await fetchGpqaDiamond();
+  const gpqaInstances = buildGpqaDiamond(gpqa);
+  const gpqaPath = join(CACHE_DIR, MODEL_DIR, "gpqa_diamond", "instances.jsonl");
+  const gpqaSha256 = writeFileWithHash(gpqaPath, toLines(gpqaInstances));
+  const canary = Object.values(gpqa.rows[0] ?? {}).find((value) => GPQA_CANARY.test(value)) ?? null;
+  console.log(
+    `  ${gpqaInstances.length} instances @ ${gpqa.revision.slice(0, 12)} (cached, not vendored)`,
+  );
+
+  console.log("→ MMLU-Pro (TIGER-Lab/MMLU-Pro, test + validation split)");
+  const mmlu = await fetchMmluPro();
+  const mmluInstances = buildMmluPro(mmlu.test, mmlu.revision);
+  const fewShot = buildMmluProFewShot(mmlu.validation);
+  const mmluPath = join(MODEL_DIR, "mmlu_pro", "instances.jsonl");
+  const mmluSha256 = writeFileWithHash(join(DATASETS_DIR, mmluPath), toLines(mmluInstances));
+  const fewShotPath = join(MODEL_DIR, "mmlu_pro", "few-shot.json");
+  const fewShotSha256 = writeFileWithHash(
+    join(DATASETS_DIR, fewShotPath),
+    `${JSON.stringify(fewShot, null, 2)}\n`,
+  );
+  console.log(
+    `  ${mmluInstances.length} instances + ${Object.keys(fewShot).length} categories × ${MMLU_PRO_FEW_SHOT_PER_CATEGORY} CoT examples @ ${mmlu.revision.slice(0, 12)}`,
+  );
+
+  return {
+    datasets: [
+      {
+        benchmark: "gpqa_diamond",
+        seed: "gpqa-diamond-mirror",
+        path: gpqaPath,
+        vendored: false,
+        instances: gpqaInstances.length,
+        sha256: gpqaSha256,
+        license: "CC-BY-4.0",
+        attribution:
+          "GPQA (Rein et al. 2024), Diamond subset — https://github.com/idavidrein/gpqa; frozen through the ungated HuggingFace mirror nmayorga7/gpqa_diamond. The official dataset card carries CC-BY-4.0 and is gated; this file is fetched into .cache and never committed.",
+        derivation:
+          "The 198 Diamond rows in file order. Options are the upstream [correct, incorrect 1..3] order permuted by seededPermutation(4, rowIndex) (the reference harness's shuffle, applied once at freeze), so target.answer is the correct option's presented letter. The upstream question-writing and validation metadata is not vendored; the canary string is recorded here, not in the rows.",
+        source: {
+          url: `https://huggingface.co/datasets/${GPQA_REPO}/tree/${gpqa.revision}`,
+          revision: gpqa.revision,
+          license: "CC-BY-4.0 (official card; MIT covers the repository's code)",
+          sha256: gpqa.sourceSha256,
+        },
+        contamination: { disclosed: true, notes: MODEL_CONTAMINATION.gpqa_diamond },
+        canary,
+      },
+      {
+        benchmark: "mmlu_pro",
+        seed: "mmlu-pro-test",
+        path: `datasets/${mmluPath}`,
+        vendored: true,
+        instances: mmluInstances.length,
+        sha256: mmluSha256,
+        license: "Apache-2.0",
+        attribution:
+          "MMLU-Pro (Wang et al. 2024), TIGER-AI-Lab — https://github.com/TIGER-AI-Lab/MMLU-Pro. Apache-2.0.",
+        derivation:
+          "The 12,032 test rows in file order. options = the upstream list with N/A placeholders filtered, presented in upstream order (A..J); target.answer = the upstream answer letter. The 5-per-category CoT few-shot examples come from the validation split and live in few-shot.json (a pinned asset, not instances).",
+        source: {
+          url: `https://huggingface.co/datasets/${MMLU_PRO_REPO}/tree/${mmlu.revision}`,
+          revision: mmlu.revision,
+          license: "Apache-2.0",
+          sha256: mmlu.testSha256,
+        },
+        contamination: { disclosed: true, notes: MODEL_CONTAMINATION.mmlu_pro },
+        canary: null,
+      },
+    ],
+    assets: [
+      {
+        path: `datasets/${fewShotPath}`,
+        sha256: fewShotSha256,
+        description:
+          "MMLU-Pro 5-shot CoT examples per category — the validation split's first 5 rows per category, in file order. Prompt material, not instances: the benchmark renders them into each prompt.",
+      },
+    ],
+  };
+}
+
 // ---------------------------------------------------------------- writer
 
 function writeDataset(
@@ -728,9 +1066,10 @@ function writeDataset(
   return sha256Hex(text);
 }
 
-async function main(): Promise<void> {
-  mkdirSync(CACHE_DIR, { recursive: true });
-
+async function buildTaskPins(): Promise<{
+  readonly datasets: readonly DatasetPin[];
+  readonly agenticImages: DatasetPins["agentic_images"];
+}> {
   console.log("→ MBPP (google-research/google-research, mbpp/mbpp.jsonl)");
   const mbpp = await fetchMbpp();
   const mbppInstances = buildMbpp(mbpp.problems, mbpp.revision);
@@ -891,13 +1230,9 @@ async function main(): Promise<void> {
   const pinnedInstances = agenticAll.filter(
     (instance) => instance.initial_state.image.digest_status === "pinned",
   );
-  const pinsFile: DatasetPins = {
-    format_version: 1,
-    generated_at: GENERATED_AT,
-    fetch_script: "scripts/fetch-datasets.ts",
-    verifier_params: VERIFIER_PARAMS,
+  return {
     datasets: pins,
-    agentic_images: {
+    agenticImages: {
       digest_status: pinnedInstances.length === agenticAll.length ? "pinned" : "unpinned",
       note:
         pinnedInstances.length === agenticAll.length
@@ -905,9 +1240,40 @@ async function main(): Promise<void> {
           : `Image tags are pinned but digests are not: ${pinnedInstances.length}/${agenticAll.length} instances resolved a digest. Re-run \`bun run datasets:fetch --pin-digests\` with a reachable registry (\`SWEBENCH_REGISTRY\`) to fill them.`,
     },
   };
+}
+
+/**
+ * Re-freezes the task layer and the model layer, then writes one pins file.
+ * `--model-only` skips the task derivation and keeps the existing task pins, so
+ * adding a model benchmark does not re-download every task seed.
+ */
+async function main(): Promise<void> {
+  mkdirSync(CACHE_DIR, { recursive: true });
+
+  const model = await buildModelPins();
+  let task: { datasets: readonly DatasetPin[]; agenticImages: DatasetPins["agentic_images"] };
+  if (MODEL_ONLY) {
+    const existing = loadPins();
+    task = { datasets: existing.datasets, agenticImages: existing.agentic_images };
+  } else {
+    task = await buildTaskPins();
+  }
+
+  const pinsFile: DatasetPins = {
+    format_version: 1,
+    generated_at: GENERATED_AT,
+    fetch_script: "scripts/fetch-datasets.ts",
+    verifier_params: VERIFIER_PARAMS,
+    datasets: task.datasets,
+    model_datasets: model.datasets,
+    model_assets: model.assets,
+    agentic_images: task.agenticImages,
+  };
   writeFileSync(join(DATASETS_DIR, "pins.json"), `${JSON.stringify(pinsFile, null, 2)}\n`);
 
-  console.log(`\n✓ wrote ${pins.length} dataset files + datasets/pins.json`);
+  console.log(
+    `\n✓ wrote ${task.datasets.length} task dataset files, ${model.datasets.length} model dataset files + datasets/pins.json`,
+  );
 }
 
 await main();

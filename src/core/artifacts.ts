@@ -12,6 +12,7 @@ import type {
   AttemptVerification,
   ConfigSnapshot,
   HarnessOverhead,
+  RunScores,
 } from "./types";
 
 /** Artifact-state problems that must stop the run or refuse a resume. */
@@ -275,13 +276,14 @@ export class RunArtifactStore {
   }
 
   /** Rewrites summary.json from the current rows (run end and resume, ADR-0002). */
-  async writeSummary(): Promise<void> {
+  async writeSummary(scores: RunScores | null = null): Promise<void> {
     const summary = assembleSummary({
       runId: this.#options.runId,
       configHash: this.configHash,
       rows: this.rows(),
       overhead: this.#overhead,
       generatedAt: new Date().toISOString(),
+      scores,
     });
     await writeFile(
       path.join(this.#runDir, "summary.json"),

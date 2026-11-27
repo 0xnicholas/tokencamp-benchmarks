@@ -313,6 +313,25 @@ export interface PrimaryScore {
   readonly weight: number;
 }
 
+/**
+ * The row view run-level scoring needs. Both an in-memory `OutcomeRow` (the
+ * runner's rows) and a stored `ArtifactAttemptRow` (the artifact store's rows)
+ * satisfy it, so a resumed run's scores cover every stored row, not just the
+ * rows it re-ran.
+ */
+export interface ScoredRow {
+  readonly instanceId: string;
+  readonly epoch: number;
+  /** The model's raw output; null when the attempt never produced one. */
+  readonly content: string | null;
+}
+
+/** A run's model-layer scores: the headline score and the reported metrics. */
+export interface RunScores {
+  readonly primary: PrimaryScore | null;
+  readonly runLevel: readonly RunLevelScore[];
+}
+
 export interface Benchmark {
   readonly meta: BenchmarkMeta;
   readonly loadInstances: () => Promise<readonly BenchmarkInstance[]>;
@@ -323,8 +342,11 @@ export interface Benchmark {
   /**
    * This benchmark's task configuration (prompt template, loop budgets, sandbox
    * spec): lands in ConfigSnapshot.taskConfiguration and therefore the configHash
-   * (ADR-0002) — a prompt or budget change forces a new config. null/undefined
-   * for benchmarks with no task configuration (model benchmarks).
+   * (ADR-0002) — a prompt or budget change forces a new config. Task benchmarks
+   * carry their loop/sandbox config here; model benchmarks carry theirs too
+   * (prompt template, option-ordering and few-shot policy, frozen dataset path),
+   * because a prompt change must move the configHash just as loudly. Undefined
+   * only for a benchmark with nothing worth pinning.
    */
   readonly taskConfiguration?: unknown;
   /**
@@ -332,8 +354,8 @@ export interface Benchmark {
    * artifact rows' difficultyTier field. null pre-calibration.
    */
   readonly instanceTiers?: () => Promise<ReadonlyMap<string, string>>;
-  readonly runLevelScores?: (rows: readonly OutcomeRow[]) => readonly RunLevelScore[];
-  readonly primaryScore?: (rows: readonly OutcomeRow[]) => PrimaryScore | undefined;
+  readonly runLevelScores?: (rows: readonly ScoredRow[]) => readonly RunLevelScore[];
+  readonly primaryScore?: (rows: readonly ScoredRow[]) => PrimaryScore | undefined;
   /**
    * Evaluation Engine hook (ADR-0005, ticket #16): run the Task Type's Verifier
    * on one attempt outcome. Called for every recorded outcome — including

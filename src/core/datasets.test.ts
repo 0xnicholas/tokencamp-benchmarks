@@ -2,19 +2,27 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 
 import {
+  MODEL_BENCHMARKS,
+  MODEL_DIR,
   TASK_TYPE_VERIFIER,
   TASK_TYPES,
   VERIFIER_PARAMS,
   instanceFiles,
   loadInstanceFile,
+  loadMmluProFewShot,
+  loadModelInstanceFile,
   loadPins,
+  modelInstanceFiles,
   validateDatasetTree,
   validateInstance,
   validateInstanceFile,
+  validateModelInstance,
+  validateModelInstanceFile,
   type AgenticInstance,
   type CodegenInstance,
   type CorpusQaInstance,
   type ExtractionInstance,
+  type MmluProInstance,
 } from "./datasets";
 
 const ROOT = "datasets";
@@ -285,6 +293,92 @@ describe("envelope validation", () => {
       const report = validateInstanceFile(file, ROOT);
       expect(report.path.split("/")).toHaveLength(3);
       expect(report.taskType).not.toBeNull();
+    }
+  });
+});
+
+describe("frozen model dataset (CI gate)", () => {
+  const mmluPro = loadModelInstanceFile(
+    `${ROOT}/model/mmlu_pro/instances.jsonl`,
+  ) as MmluProInstance[];
+
+  test("MMLU-Pro carries the full test split with in-range target letters", () => {
+    expect(mmluPro).toHaveLength(12032);
+    for (const instance of mmluPro) {
+      const { options, category } = instance.input;
+      expect(options.length).toBeGreaterThanOrEqual(2);
+      expect(options.length).toBeLessThanOrEqual(10);
+      expect(options).not.toContain("N/A");
+      expect("ABCDEFGHIJ".slice(0, options.length)).toContain(instance.target.answer);
+      expect(category.length).toBeGreaterThan(0);
+    }
+  });
+
+  test("the MMLU-Pro few-shot asset carries 5 examples per category", () => {
+    const fewShot = loadMmluProFewShot(`${ROOT}/model/mmlu_pro/few-shot.json`);
+    const categories = Object.keys(fewShot);
+    expect(categories.length).toBe(14);
+    for (const category of categories) {
+      expect(fewShot[category]).toHaveLength(5);
+      for (const example of fewShot[category]!) {
+        expect(example.question.length).toBeGreaterThan(0);
+        expect(example.options.length).toBeGreaterThan(1);
+        expect(example.cot_content.length).toBeGreaterThan(0);
+      }
+    }
+    const instanceCategories = new Set(mmluPro.map((instance) => instance.input.category));
+    expect([...instanceCategories].sort()).toEqual(categories.sort());
+  });
+
+  test("pins record both model datasets, their licences and contamination", () => {
+    const pins = loadPins(ROOT);
+    expect(pins.model_datasets).toHaveLength(2);
+    const gpqaPin = pins.model_datasets.find((pin) => pin.benchmark === "gpqa_diamond")!;
+    const mmluPin = pins.model_datasets.find((pin) => pin.benchmark === "mmlu_pro")!;
+    // GPQA's upstream is gated: fetched, never committed.
+    expect(gpqaPin.vendored).toBe(false);
+    expect(gpqaPin.path.startsWith(".cache/")).toBe(true);
+    expect(gpqaPin.canary).toMatch(/^gpqa:/);
+    expect(gpqaPin.license).toBe("CC-BY-4.0");
+    expect(gpqaPin.instances).toBe(198);
+    expect(mmluPin.vendored).toBe(true);
+    expect(mmluPin.path).toBe(`${ROOT}/model/mmlu_pro/instances.jsonl`);
+    expect(mmluPin.license).toBe("Apache-2.0");
+    for (const pin of [gpqaPin, mmluPin]) {
+      expect(pin.attribution.length).toBeGreaterThan(0);
+      expect(pin.derivation.length).toBeGreaterThan(0);
+      expect(pin.source.revision.length).toBeGreaterThan(0);
+      expect(pin.contamination.disclosed).toBe(true);
+    }
+  });
+
+  test("the model schema parses and names both benchmarks", () => {
+    const schema = JSON.parse(
+      readFileSync(`${ROOT}/schema/model-instance.schema.json`, "utf8"),
+    ) as { properties: { benchmark: { enum: string[] } } };
+    expect(schema.properties.benchmark.enum).toEqual([...MODEL_BENCHMARKS]);
+  });
+
+  test("a model instance with a drifted answer letter or unknown benchmark is rejected", () => {
+    const base = mmluPro[0]!;
+    expect(validateModelInstance(base)).toEqual([]);
+
+    const badLetter = { ...base, target: { answer: "Z" } };
+    expect(validateModelInstance(badLetter).join("\n")).toContain("target.answer");
+
+    const badBenchmark = { ...base, benchmark: "humaneval" };
+    expect(validateModelInstance(badBenchmark).join("\n")).toContain("benchmark: expected one of");
+
+    const undisclosed = { ...base, contamination: { disclosed: false, notes: "nope" } };
+    expect(validateModelInstance(undisclosed)).toContain("contamination.disclosed: must be true");
+  });
+
+  test("model files are not mistaken for task instances", () => {
+    for (const file of instanceFiles(ROOT)) {
+      expect(file).not.toContain(`/${MODEL_DIR}/`);
+    }
+    for (const file of modelInstanceFiles(ROOT)) {
+      expect(validateModelInstanceFile(file, ROOT).benchmark).not.toBeNull();
     }
   });
 });

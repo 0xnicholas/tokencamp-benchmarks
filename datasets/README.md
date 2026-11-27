@@ -9,6 +9,7 @@ Scoring semantics (what `verifier` points at): [`docs/adr/0005-deterministic-qua
 ```
 datasets/
   schema/task-instance.schema.json          # the Task Instance envelope
+  schema/model-instance.schema.json         # the Model Instance envelope
   pins.json                                 # per-file sha256, source revision, license, derivation
   code_generation/mbpp-test/                # MBPP test split (500)
   corpus_qa/drop-dev-stratified/            # DROP dev, stratified (300)
@@ -16,7 +17,36 @@ datasets/
   structured_extraction/synthetic-v1/       # in-house synthetic extraction (150)
   agentic_repo_task/swebench-lite/          # SWE-bench Lite, all adopted (300)
   agentic_repo_task/swebench-lite-first-report/     # pinned subset for the first report (50)
+  model/mmlu_pro/                           # MMLU-Pro test split (12,032) + few-shot.json
 ```
+
+GPQA-Diamond (the model layer's reasoning benchmark) is **not** vendored: its
+upstream dataset is gated and asks that examples not be republished in plain
+text. The freeze writes it to the gitignored `.cache/datasets/model/gpqa_diamond/`
+instead, and `pins.json` records its source revision, derived sha256, licence and
+canary — so a re-freeze that drifts from the pin fails loudly, and the public
+repo publishes scores, not the gated questions. Fetch it with
+`bun scripts/fetch-datasets.ts --model-only` before running `gpqa_diamond`.
+
+The model layer's envelope is deliberately *not* the Task Instance envelope: a
+Model Benchmark instance has no Task Type, no Verifier and no difficulty tier
+(scoring is the benchmark's run-level job — `summary.json`'s `scores` block,
+ADR-0002's amendment), so it gets its own schema and its own pins array:
+
+```jsonc
+{
+  "id": "mmlu_pro-0",
+  "benchmark": "mmlu_pro",
+  "seed": { "name": "mmlu-pro", "version": "TIGER-Lab/MMLU-Pro@<sha>", "license": "Apache-2.0", "source_url": "…" },
+  "input": { "question": "…", "options": ["…"], "category": "business", "source": "ori_mmlu-business", "question_id": 70 },
+  "target": { "answer": "I" },              // the correct option's letter in presented order
+  "contamination": { "disclosed": true, "notes": "…" }
+}
+```
+
+`pins.json` gains `model_datasets` (`vendored: true|false`, canary, source,
+licence, derivation) and `model_assets` (prompt material pinned by sha256 — the
+MMLU-Pro 5-shot CoT file). Both trees are validated by the same command.
 
 Every line is one Task Instance:
 
@@ -89,8 +119,12 @@ carry the disclosure.
 bun run datasets:fetch            # fetch seeds into .cache/datasets, derive, rewrite JSONL + pins.json
 bun run datasets:fetch --refresh  # re-download every seed artifact first
 bun run datasets:pin-digests      # also resolve SWE-bench image digests (needs a reachable registry)
-bun run datasets:validate         # CI gate: envelope + pins.json sha256/counts/licenses
+bun scripts/fetch-datasets.ts --model-only  # re-derive the model layer only, keeping the task pins
+bun run datasets:validate         # CI gate: envelopes + pins.json sha256/counts/licenses (task + model)
 ```
+
+The freeze environment reaches `github.com` (contents + codeload) and
+`hf-mirror.com`, but not `raw.githubusercontent.com` or `huggingface.co`.
 
 Derived files are deterministic; if `datasets:validate` reports a sha256 mismatch
 after a re-freeze, the seed moved or a derivation rule changed — re-pin deliberately

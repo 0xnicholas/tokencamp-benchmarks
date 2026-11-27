@@ -3,6 +3,7 @@ import type {
   HarnessOverhead,
   VerificationAggregate,
   MoneyAggregate,
+  RunScores,
   SettleFlag,
 } from "./types";
 
@@ -53,6 +54,12 @@ export interface RunSummary {
   };
   /** Benchmark-side cost, disclosed but excluded from the CPET numerator (ADR-0006). */
   readonly harnessOverhead: HarnessOverhead & { readonly totalUsd: number; readonly note: string };
+  /**
+   * Model-layer run-level scores (accuracy, per-category rates, pass@k), or
+   * null for benchmarks that declare none. Task-layer quality lives in
+   * `quality`/`configs` — the two are never merged into one number.
+   */
+  readonly scores: RunScores | null;
 }
 
 function groupBy(
@@ -179,8 +186,11 @@ export function assembleSummary(input: {
   readonly rows: readonly ArtifactAttemptRow[];
   readonly overhead: HarnessOverhead;
   readonly generatedAt: string;
+  /** Run-level scores over `rows`; null/omitted for benchmarks that declare none. */
+  readonly scores?: RunScores | null;
 }): RunSummary {
   const { rows, overhead, runId, configHash, generatedAt } = input;
+  const scores = input.scores ?? null;
 
   const configGroups = groupBy(rows, (row) => `${row.benchmarkId}|${row.model}`);
   const typeGroups = groupBy(rows, (row) => row.benchmarkId);
@@ -237,5 +247,6 @@ export function assembleSummary(input: {
       totalUsd: totalOverheadUsd,
       note: "benchmark-side execution cost (verifier runs, sandbox startup) — excluded from CPET (ADR-0006)",
     },
+    scores,
   };
 }
