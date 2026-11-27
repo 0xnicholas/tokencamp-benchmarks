@@ -10,7 +10,10 @@
  * The loop owns the attempt scope's lifecycle: `beginAttempt` before the first
  * call, `finish` exactly once — on completion, on budget exhaustion, on
  * transport failure, even when the run aborts mid-epoch. Spend that happened
- * is spend that is recorded.
+ * is spend that is recorded. A patch extraction that fails (the container died,
+ * git itself failed) also leaves the row closed — output null — and then
+ * rethrows: the failure belongs to the harness, but dropping the row would
+ * vanish spend that was already paid.
  *
  * Invalid tool calls (unparseable JSON, unknown tool, bad arguments) are
  * model outcomes: the error text feeds back as the tool result and the turn
@@ -168,7 +171,19 @@ export async function driveAgentLoop(input: AgentLoopInput): Promise<AgentLoopRe
     // Abort/systemic exits skip extraction: the run is dying, and no outcome
     // was produced to hand to verification.
     const extract = input.extractOutput !== undefined && status !== "systemic-error";
-    const output = extract ? await input.extractOutput!() : null;
+    let output: string | null = null;
+    let extractionError: unknown = null;
+    if (extract) {
+      try {
+        output = await input.extractOutput!();
+      } catch (error) {
+        // Extraction is harness failure, not a model outcome: the row closes
+        // anyway (ADR-0005 never drops a row; the epoch's spend is real), the
+        // patch is recorded as absent, and the failure surfaces afterwards so
+        // it can never be mistaken for an empty trajectory.
+        extractionError = error;
+      }
+    }
     scope.finish({
       status,
       output,
@@ -179,6 +194,9 @@ export async function driveAgentLoop(input: AgentLoopInput): Promise<AgentLoopRe
       sandboxSpec: input.sandboxSpec,
       stopReason,
     });
+    if (extractionError !== null) {
+      throw extractionError;
+    }
     return {
       stopReason: stopReason ?? "model-stopped",
       attemptStatus: status,

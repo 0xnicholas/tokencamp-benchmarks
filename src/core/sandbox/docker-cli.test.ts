@@ -124,6 +124,36 @@ describe("DockerCli.createContainer / destroy", () => {
     await cli.destroy("tokencamp-loop-abc");
     expect(await callsOf(fake.log)).toEqual(["kill tokencamp-loop-abc"]);
   });
+
+  test("destroy is idempotent: a container that already died is success, not a run-killing error", async () => {
+    // `--rm` removes the container when its keepalive dies (OOM kill, the
+    // model running `kill 1`), so the kill can land on nothing. That is the
+    // state destroy promises; throwing here turns a finished epoch into an
+    // unexpected error and aborts the whole run (#19 wrap-up).
+    const removed = await fakeDocker(
+      "destroy-removed",
+      () =>
+        `echo "Error response from daemon: Cannot kill container: ctr: No such container: ctr" >&2\nexit 1`,
+    );
+    await expect(new DockerCli({ dockerBin: removed.bin }).destroy("ctr")).resolves.toBeUndefined();
+
+    const stopped = await fakeDocker(
+      "destroy-stopped",
+      () =>
+        `echo "Error response from daemon: Cannot kill container: ctr: Container ctr is not running" >&2\nexit 1`,
+    );
+    await expect(new DockerCli({ dockerBin: stopped.bin }).destroy("ctr")).resolves.toBeUndefined();
+  });
+
+  test("destroy still refuses loudly for a real failure (daemon down)", async () => {
+    const broken = await fakeDocker(
+      "destroy-broken",
+      () => `echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" >&2\nexit 1`,
+    );
+    await expect(new DockerCli({ dockerBin: broken.bin }).destroy("ctr")).rejects.toThrow(
+      /docker kill ctr failed/,
+    );
+  });
 });
 
 describe("DockerCli.prepareImage", () => {

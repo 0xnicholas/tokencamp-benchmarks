@@ -315,7 +315,13 @@ export class DockerCli {
     };
   }
 
-  /** Kill an ephemeral container — `--rm` removes it as the kill lands. */
+  /**
+   * Kill an ephemeral container — `--rm` removes it as the kill lands. Destroy
+   * is idempotent: a container that already died (OOM kill, a reaped
+   * keepalive, the model's own `kill 1`) is already in the promised state, so
+   * "No such container"/"is not running" is success. Only a kill that failed
+   * for another reason is infrastructure failure.
+   */
   async destroy(containerName: string): Promise<void> {
     const proc = Bun.spawn([this.#dockerBin, "kill", containerName], {
       stdout: "ignore",
@@ -324,11 +330,21 @@ export class DockerCli {
     const exitCode = await proc.exited;
     if (exitCode !== 0) {
       const stderr = await new Response(proc.stderr).text().catch(() => "");
+      if (containerAlreadyGone(stderr)) return;
       throw new Error(
         `docker kill ${containerName} failed (exit ${exitCode}): ${tailBytes(stderr)}`,
       );
     }
   }
+}
+
+/**
+ * Docker's two ways of saying the container is already gone: the daemon no
+ * longer knows it (`--rm` reaped it) or its main process exited before the
+ * kill arrived. Both are the state destroy promises.
+ */
+function containerAlreadyGone(stderr: string): boolean {
+  return /no such container|is not running/i.test(stderr);
 }
 
 /**

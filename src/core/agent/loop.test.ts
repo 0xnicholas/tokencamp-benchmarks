@@ -526,6 +526,61 @@ describe("driveAgentLoop — the fixed loop (ADR-0007)", () => {
     expect(extractionCalls).toHaveLength(0);
   });
 
+  test("a failed patch extraction still closes the row — spend recorded, output null — then rethrows", async () => {
+    const fx = fixture({
+      extractOutput: async () => {
+        throw new Error("outcome patch extraction failed (git diff exited 128): No such container");
+      },
+    });
+    const promise = fx.run([{ content: "Done.", toolCalls: [], usage: USAGE_A }]);
+    expect(promise).rejects.toThrow(/outcome patch extraction failed/);
+    await promise.catch(() => {});
+
+    // The extraction failure is harness failure, not a model outcome — but the
+    // epoch's spend is real, so the row closes exactly once (the loop's own
+    // contract) before the failure surfaces.
+    expect(fx.rows).toHaveLength(1);
+    const row = fx.rows[0]!;
+    expect(row.status).toBe("ok");
+    expect(row.stopReason).toBe("model-stopped");
+    expect(row.output).toBeNull();
+    expect(row.usage).toEqual(USAGE_A);
+    expect(row.rawCalls).toHaveLength(1);
+  });
+
+  test("extraction failure after a transport failure still closes the row (status transport-failed)", async () => {
+    const rows: AttemptRecord[] = [];
+    const ledger = new AttemptLedger({ onAttempt: (record) => rows.push(record) });
+    const resolver = new FakeResolver(ledger, [{ content: "never", toolCalls: [] }]);
+    resolver.failOnTurn(1, new TransportFailedError("transport exhausted", "inst-1", 1));
+    const promise = driveAgentLoop({
+      runId: "run-1",
+      benchmarkId: "agentic_repo_task",
+      instanceId: "inst-1",
+      epoch: 1,
+      model: "fake/model",
+      temperature: 0,
+      resolver,
+      sandbox: fakeSandbox(),
+      signal: new AbortController().signal,
+      tools: AGENTIC_TOOL_DEFINITIONS,
+      budgets: DEFAULT_AGENT_LOOP_BUDGETS,
+      sandboxSpec: "docker:4cpu:16gb",
+      extractOutput: async () => {
+        throw new Error("outcome patch extraction failed (git diff exited 128)");
+      },
+      messages: initialMessages(),
+    });
+    expect(promise).rejects.toThrow(/outcome patch extraction failed/);
+    await promise.catch(() => {});
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("transport-failed");
+    expect(rows[0]!.stopReason).toBe("transport-failed");
+    expect(rows[0]!.output).toBeNull();
+    expect(rows[0]!.rawCalls.map((call) => call.status)).toEqual(["transport-failed"]);
+  });
+
   test("a model that stops immediately still produces its row — measured, never special-cased", async () => {
     const fx = fixture();
     const result = await fx.run([{ content: "I cannot use tools.", toolCalls: [] }]);
