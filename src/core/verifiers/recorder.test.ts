@@ -47,6 +47,7 @@ const record = (instanceId: string, epoch: number, attempt: number): AttemptReco
   cost: null,
   toolCalls: [],
   sandboxSpec: null,
+  stopReason: null,
 });
 
 const outcomeRow = (instanceId: string, epoch: number): OutcomeRow => ({

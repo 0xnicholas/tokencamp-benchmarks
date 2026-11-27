@@ -77,6 +77,18 @@ export interface GenerateResult {
 export interface GenerationResolver {
   readonly providerFor: (modelId: string) => string;
   readonly generate: (call: GenerateCall) => Promise<GenerateResult>;
+  /**
+   * Opens the per-epoch attempt scope the agentic loop works inside (ADR-0007):
+   * while open, that epoch's generate() calls accumulate into one attempt row's
+   * rawCalls. Required by the agentic loop; plain single-shot resolvers omit it.
+   */
+  readonly beginAttempt?: (key: {
+    readonly runId: string;
+    readonly benchmarkId: string;
+    readonly model: string;
+    readonly instanceId: string;
+    readonly epoch: number;
+  }) => AttemptScope;
 }
 
 export interface InstanceContext {
@@ -238,7 +250,22 @@ export interface AttemptRecord {
   readonly toolCalls: readonly ToolCallMetering[];
   /** Which pinned sandbox spec priced this attempt's toolCalls; null = tool-free. */
   readonly sandboxSpec: string | null;
+  /** Why the Agent Loop ended (agentic rows); null on single-shot rows. */
+  readonly stopReason: AttemptStopReason | null;
 }
+
+/**
+ * Why an Agent Loop epoch ended (ADR-0007's "status flag on the attempt row"):
+ * budget exhaustion still verifies — the flag discloses why the loop stopped,
+ * it is not a failure status. null on single-shot rows (no loop).
+ */
+export type AttemptStopReason =
+  | "model-stopped"
+  | "turn-cap"
+  | "tool-call-cap"
+  | "epoch-clock"
+  | "transport-failed"
+  | "aborted";
 
 /**
  * Scope the agentic loop opens around an epoch so the loop's generate() calls
@@ -253,6 +280,7 @@ export interface AttemptScope {
     readonly providerResponseId?: string | null;
     readonly toolCalls?: readonly ToolCallMetering[];
     readonly sandboxSpec?: string | null;
+    readonly stopReason?: AttemptStopReason | null;
   }) => void;
 }
 
@@ -290,6 +318,18 @@ export interface Benchmark {
     instance: BenchmarkInstance,
     ctx: InstanceContext,
   ) => Promise<InstanceOutcome>;
+  /**
+   * This benchmark's task configuration (prompt template, loop budgets, sandbox
+   * spec): lands in ConfigSnapshot.taskConfiguration and therefore the configHash
+   * (ADR-0002) — a prompt or budget change forces a new config. null/undefined
+   * for benchmarks with no task configuration (model benchmarks).
+   */
+  readonly taskConfiguration?: unknown;
+  /**
+   * Instance id → difficulty tier from the frozen dataset (ADR-0003), for the
+   * artifact rows' difficultyTier field. null pre-calibration.
+   */
+  readonly instanceTiers?: () => Promise<ReadonlyMap<string, string>>;
   readonly runLevelScores?: (rows: readonly OutcomeRow[]) => readonly RunLevelScore[];
   readonly primaryScore?: (rows: readonly OutcomeRow[]) => PrimaryScore | undefined;
   /**
@@ -324,5 +364,6 @@ export interface ConfigSnapshot {
   readonly gitSha: string | null;
   readonly params: RunParams;
   readonly priceTableRef: string | null;
-  readonly taskConfiguration: null;
+  /** The benchmark's task configuration (prompt/budgets for task layer); null for model layer. */
+  readonly taskConfiguration: unknown;
 }

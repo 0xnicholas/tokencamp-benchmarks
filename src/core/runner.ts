@@ -219,7 +219,7 @@ export async function runBenchmark(input: RunnerInput): Promise<RunResult> {
       resumeId: input.resumeId ?? null,
     },
     priceTableRef: input.priceTableRef ?? null,
-    taskConfiguration: null,
+    taskConfiguration: benchmark.taskConfiguration ?? null,
   };
 
   return {

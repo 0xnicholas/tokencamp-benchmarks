@@ -3,6 +3,7 @@ import type {
   AttemptRecord,
   AttemptScope,
   AttemptStatus,
+  AttemptStopReason,
   ToolCallMetering,
   Usage,
 } from "./types";
@@ -80,6 +81,7 @@ export class AttemptLedger {
       cost: null,
       toolCalls: [],
       sandboxSpec: null,
+      stopReason: null,
     };
     this.#rows.push(record);
     this.#onAttempt(record);
@@ -101,6 +103,7 @@ export class AttemptLedger {
         providerResponseId?: string | null;
         toolCalls?: readonly ToolCallMetering[];
         sandboxSpec?: string | null;
+        stopReason?: AttemptStopReason | null;
       }) => {
         this.#openScopes.delete(scopeKey(key.instanceId, key.epoch));
         const record: AttemptRecord = {
@@ -120,6 +123,7 @@ export class AttemptLedger {
           cost: null,
           toolCalls: summary.toolCalls ?? [],
           sandboxSpec: summary.sandboxSpec ?? null,
+          stopReason: summary.stopReason ?? null,
         };
         this.#rows.push(record);
         this.#onAttempt(record);

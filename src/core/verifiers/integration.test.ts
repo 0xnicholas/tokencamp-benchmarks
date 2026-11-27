@@ -244,6 +244,7 @@ describe("Evaluation Engine end-to-end (CLI wiring)", () => {
       cost: null,
       toolCalls: [],
       sandboxSpec: null,
+      stopReason: null,
     });
     first.appendVerification(
       { instanceId: "ext-perfect", epoch: 1, attempt: row.attempt },

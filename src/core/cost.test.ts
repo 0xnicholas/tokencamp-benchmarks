@@ -47,6 +47,7 @@ function attemptRow(overrides: Partial<AttemptRecord> = {}): AttemptRecord {
     cost: null,
     toolCalls: [],
     sandboxSpec: null,
+    stopReason: null,
     ...overrides,
   };
 }

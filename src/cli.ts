@@ -7,6 +7,7 @@ import { VerificationRecorder } from "./core/verifiers/recorder";
 import { loadPriceTable, type PriceTable } from "./core/prices";
 import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
 import { runBenchmark } from "./core/runner";
+import { registerAgenticBenchmarks } from "./benchmarks/task/agentic-repo-task";
 import type { GenerationResolver, OutcomeRow } from "./core/types";
 
 const DEFAULT_PRICE_TABLE_PATH = "prices/prices.json";
@@ -26,6 +27,10 @@ Options:
   --resume-id <id>       Reopen run <id> in --artifact-dir: refuses on configHash mismatch,
                          skips completed instances, appends new rows (ADR-0002/0006)
   --max-spend-usd <usd>  Refuse new attempts once settled spend reaches this budget (ADR-0006)
+  --turn-cap <n>         Agentic loop: max model calls per epoch (default 30, ADR-0007)
+  --tool-call-cap <n>    Agentic loop: max tool calls per epoch (default 100, ADR-0007)
+  --tool-timeout-seconds <n>   Agentic loop: per-tool-call wall-clock cap (default 600, ADR-0007)
+  --epoch-cap-seconds <n>      Agentic loop: epoch wall-clock cap (default 1800, ADR-0007)
   --list                 List registered benchmarks and exit
 `;
 
@@ -40,6 +45,10 @@ const VALUE_FLAGS = new Set([
   "--artifact-dir",
   "--resume-id",
   "--max-spend-usd",
+  "--turn-cap",
+  "--tool-call-cap",
+  "--tool-timeout-seconds",
+  "--epoch-cap-seconds",
 ]);
 
 const NUMERIC_FLAGS = new Set([
@@ -49,6 +58,10 @@ const NUMERIC_FLAGS = new Set([
   "--epochs",
   "--concurrency",
   "--max-spend-usd",
+  "--turn-cap",
+  "--tool-call-cap",
+  "--tool-timeout-seconds",
+  "--epoch-cap-seconds",
 ]);
 
 interface CliArgs {
@@ -62,6 +75,10 @@ interface CliArgs {
   artifactDir?: string;
   resumeId?: string;
   maxSpendUsd?: number;
+  turnCap?: number;
+  toolCallCap?: number;
+  toolTimeoutSeconds?: number;
+  epochCapSeconds?: number;
   list: boolean;
 }
 
@@ -137,6 +154,18 @@ function parseArgs(argv: readonly string[]): ParseOutcome {
         case "--max-spend-usd":
           args.maxSpendUsd = parsed;
           break;
+        case "--turn-cap":
+          args.turnCap = parsed;
+          break;
+        case "--tool-call-cap":
+          args.toolCallCap = parsed;
+          break;
+        case "--tool-timeout-seconds":
+          args.toolTimeoutSeconds = parsed;
+          break;
+        case "--epoch-cap-seconds":
+          args.epochCapSeconds = parsed;
+          break;
       }
     } else {
       switch (flag) {
@@ -186,6 +215,8 @@ function printOutcome(row: OutcomeRow): void {
 }
 
 async function run(args: CliArgs): Promise<number> {
+  // Registration happened at the top level (with the parsed budget overrides,
+  // ADR-0007) so --list and registry lookups both see the task benchmarks.
   const benchmarkId = args.benchmark;
   if (benchmarkId === undefined) {
     console.error("--benchmark is required (use --list to see registered benchmarks)");
@@ -195,6 +226,26 @@ async function run(args: CliArgs): Promise<number> {
   if (benchmark === undefined) {
     console.error(
       `unknown benchmark "${benchmarkId}" (registered: ${benchmarkIds().join(", ") || "none"})`,
+    );
+    return 2;
+  }
+
+  // Loop-budget flags only mean something on a benchmark with loop budgets:
+  // silently ignoring them would run (and hash) a different config than the
+  // operator asked for.
+  const benchmarkBudgets = (
+    benchmark.taskConfiguration as { budgets?: { turnCap: number } | null } | undefined
+  )?.budgets;
+  const hasLoopBudgets = benchmarkBudgets != null;
+  if (
+    !hasLoopBudgets &&
+    (args.turnCap !== undefined ||
+      args.toolCallCap !== undefined ||
+      args.toolTimeoutSeconds !== undefined ||
+      args.epochCapSeconds !== undefined)
+  ) {
+    console.error(
+      `loop-budget flags require an agentic loop benchmark — "${benchmarkId}" has no loop budgets to override`,
     );
     return 2;
   }
@@ -265,6 +316,8 @@ async function run(args: CliArgs): Promise<number> {
   // The artifact store streams cost-enriched attempt rows to results.jsonl and
   // refuses a resume whose configHash (or price-table pin) drifted.
   let store: RunArtifactStore | null = null;
+  const instanceTiers =
+    benchmark.instanceTiers !== undefined ? await benchmark.instanceTiers() : undefined;
   if (args.artifactDir !== undefined) {
     try {
       store = await RunArtifactStore.init({
@@ -279,12 +332,13 @@ async function run(args: CliArgs): Promise<number> {
             gitSha: resolveGitSha(),
             params,
             priceTableRef,
-            taskConfiguration: null,
+            taskConfiguration: benchmark.taskConfiguration ?? null,
           },
           tokencampVersion,
           catalogSnapshotSha256,
         },
         priceTable,
+        ...(instanceTiers !== undefined ? { instanceTiers } : {}),
       });
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
@@ -300,7 +354,15 @@ async function run(args: CliArgs): Promise<number> {
     // guard always — `--max-spend-usd` must bite even on a run that writes no
     // results (ADR-0006). In-flight attempts finish; only new ones are refused.
     onAttempt: (record) => {
-      const row = recordAttempt({ store, priceTable, budget }, record);
+      const row = recordAttempt(
+        {
+          store,
+          priceTable,
+          budget,
+          ...(instanceTiers !== undefined ? { instanceTiers } : {}),
+        },
+        record,
+      );
       // Verdicts join onto recorded rows — the recorder resolves the attempt
       // number (last recorded per (instanceId, epoch), ADR-0002 amendment).
       recorder.noteRecorded(row);
@@ -366,6 +428,23 @@ if (!parsed.ok) {
   console.error(`${parsed.error}\n\n${USAGE}`);
   process.exit(2);
 }
+
+// Register the task benchmarks before any registry consumption: agentic loop
+// budgets are CLI-overridable (ADR-0007), so registration carries the parsed
+// overrides into the benchmarks' taskConfiguration (and therefore configHash).
+const cliBudgetOverrides = {
+  ...(parsed.args.turnCap !== undefined ? { turnCap: parsed.args.turnCap } : {}),
+  ...(parsed.args.toolCallCap !== undefined ? { toolCallCap: parsed.args.toolCallCap } : {}),
+  ...(parsed.args.toolTimeoutSeconds !== undefined
+    ? { toolTimeoutMs: parsed.args.toolTimeoutSeconds * 1000 }
+    : {}),
+  ...(parsed.args.epochCapSeconds !== undefined
+    ? { epochCapMs: parsed.args.epochCapSeconds * 1000 }
+    : {}),
+};
+registerAgenticBenchmarks({
+  ...(Object.keys(cliBudgetOverrides).length > 0 ? { budgets: cliBudgetOverrides } : {}),
+});
 
 if (parsed.args.list) {
   printList();
