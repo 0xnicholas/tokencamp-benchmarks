@@ -257,6 +257,21 @@ export class PriceTable {
   }
 }
 
+/**
+ * Startup gate (ADR-0006): a benchmark that prices tool time must have its
+ * sandbox spec in the pinned table before anything runs. A missing pin found
+ * at row-enrichment time fails *after* the spend it was supposed to price —
+ * and before the row carrying it is appended.
+ */
+export function assertSandboxSpecPriced(
+  priceTable: PriceTable,
+  sandboxSpec: string | null | undefined,
+): void {
+  if (typeof sandboxSpec === "string") {
+    priceTable.sandboxRate(sandboxSpec);
+  }
+}
+
 export interface LoadedPriceTable {
   readonly table: PriceTable;
   /** sha256 over the exact file bytes — the manifest's catalog snapshot / price-table pin. */

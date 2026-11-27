@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AbortRunError, TransportFailedError } from "../errors";
+import { AbortRunError, ContextOverflowError, TransportFailedError } from "../errors";
 import { AttemptLedger } from "../attempts";
 import type {
   AttemptRecord,
@@ -132,14 +132,14 @@ class FakeResolver implements AgentResolver {
   }
 
   /** Swap the scripted behavior for a throw (transport/systemic failure tests). */
-  failOnTurn(turnNumber: number, error: Error): void {
+  failOnTurn(turnNumber: number, error: Error, status: AttemptStatus = "transport-failed"): void {
     const original = this.generate.bind(this);
     this.generate = async (call: GenerateCall): Promise<GenerateResult> => {
       if (this.messagesSeen.length + 1 === turnNumber) {
         this.messagesSeen.push([...call.messages]);
         this.#scope?.recordCall({
           traceId: `trace-failed-${turnNumber}`,
-          status: "transport-failed",
+          status,
           generationId: null,
           usage: ZERO_USAGE,
           latencyMs: 5,
@@ -579,6 +579,86 @@ describe("driveAgentLoop — the fixed loop (ADR-0007)", () => {
     expect(rows[0]!.stopReason).toBe("transport-failed");
     expect(rows[0]!.output).toBeNull();
     expect(rows[0]!.rawCalls.map((call) => call.status)).toEqual(["transport-failed"]);
+  });
+
+  test("spend guard: already at the cap — no model call, the row still closes and verifies", async () => {
+    const fx = fixture();
+    const result = await fx.run([{ content: "unused" }], { budget: { exceeded: true } });
+
+    expect(result.stopReason).toBe("spend-cap");
+    expect(result.attemptStatus).toBe("ok");
+    expect(result.usage).toEqual(ZERO_USAGE);
+    expect(fx.lastResolver.messagesSeen).toHaveLength(0);
+    // Budget exhaustion still produces the outcome: the patch is extracted and
+    // verified, the flag discloses why the loop stopped (ADR-0007).
+    expect(result.output).toBe("PATCH-BYTES");
+    expect(fx.rows).toHaveLength(1);
+    expect(fx.rows[0]!.stopReason).toBe("spend-cap");
+    expect(fx.rows[0]!.status).toBe("ok");
+  });
+
+  test("spend guard: checked between turns — the cap stops the next model call", async () => {
+    const fx = fixture();
+    let reads = 0;
+    const budget = {
+      get exceeded(): boolean {
+        return reads++ > 0;
+      },
+    };
+    const result = await fx.run(
+      [
+        { toolCalls: [{ id: "c1", name: "list_files", arguments: "{}" }], usage: USAGE_A },
+        { content: "must never be requested", usage: USAGE_B },
+      ],
+      { budget },
+    );
+
+    expect(result.stopReason).toBe("spend-cap");
+    expect(fx.lastResolver.messagesSeen).toHaveLength(1);
+    expect(result.usage).toEqual(USAGE_A);
+    expect(fx.rows).toHaveLength(1);
+    expect(fx.rows[0]!.stopReason).toBe("spend-cap");
+    expect(fx.rows[0]!.output).toBe("PATCH-BYTES");
+  });
+
+  test("context overflow ends the epoch as a disclosed outcome, never the run", async () => {
+    const rows: AttemptRecord[] = [];
+    const ledger = new AttemptLedger({ onAttempt: (record) => rows.push(record) });
+    const resolver = new FakeResolver(ledger, [
+      { toolCalls: [{ id: "c1", name: "list_files", arguments: "{}" }], usage: USAGE_A },
+      { content: "unused" },
+    ]);
+    resolver.failOnTurn(
+      2,
+      new ContextOverflowError("HTTP 400: context_length_exceeded", "inst-1", 1),
+      "context-limit",
+    );
+    const result = await driveAgentLoop({
+      runId: "run-1",
+      benchmarkId: "agentic_repo_task",
+      instanceId: "inst-1",
+      epoch: 1,
+      model: "fake/model",
+      temperature: 0,
+      resolver,
+      sandbox: fakeSandbox(),
+      signal: new AbortController().signal,
+      tools: AGENTIC_TOOL_DEFINITIONS,
+      budgets: DEFAULT_AGENT_LOOP_BUDGETS,
+      sandboxSpec: "docker:4cpu:16gb",
+      extractOutput: async () => "PATCH-BYTES",
+      messages: initialMessages(),
+    });
+
+    expect(result.stopReason).toBe("context-limit");
+    expect(result.attemptStatus).toBe("ok");
+    expect(result.output).toBe("PATCH-BYTES");
+    expect(result.usage).toEqual(USAGE_A);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("ok");
+    expect(rows[0]!.stopReason).toBe("context-limit");
+    // The overflowed call failed and was not billed; the earlier turns were.
+    expect(rows[0]!.rawCalls.map((call) => call.status)).toEqual(["ok", "context-limit"]);
   });
 
   test("a model that stops immediately still produces its row — measured, never special-cased", async () => {

@@ -4,7 +4,7 @@ import { AttemptLedger } from "./core/attempts";
 import { RunBudget } from "./core/budget";
 import { RunArtifactStore, recordAttempt } from "./core/artifacts";
 import { VerificationRecorder } from "./core/verifiers/recorder";
-import { loadPriceTable, type PriceTable } from "./core/prices";
+import { assertSandboxSpecPriced, loadPriceTable, type PriceTable } from "./core/prices";
 import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
 import { runBenchmark } from "./core/runner";
 import { registerAgenticBenchmarks } from "./benchmarks/task/agentic-repo-task";
@@ -214,7 +214,7 @@ function printOutcome(row: OutcomeRow): void {
   console.error(`${row.status} ${row.instanceId} epoch=${row.epoch} (${latency})`);
 }
 
-async function run(args: CliArgs): Promise<number> {
+async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
   // Registration happened at the top level (with the parsed budget overrides,
   // ADR-0007) so --list and registry lookups both see the task benchmarks.
   const benchmarkId = args.benchmark;
@@ -291,6 +291,20 @@ async function run(args: CliArgs): Promise<number> {
     );
     return 2;
   }
+  // Same discipline for the sandbox: a benchmark that prices tool time must
+  // have its pinned machine rate before anything runs. A missing pin found at
+  // row-enrichment time fails *after* the spend it was meant to price.
+  const taskConfiguration = benchmark.taskConfiguration as { sandboxSpec?: unknown } | undefined;
+  const sandboxSpec =
+    typeof taskConfiguration?.sandboxSpec === "string" ? taskConfiguration.sandboxSpec : null;
+  try {
+    assertSandboxSpecPriced(priceTable, sandboxSpec);
+  } catch (error) {
+    console.error(
+      `${error instanceof Error ? error.message : String(error)}\n\nnothing ran — the benchmark's sandbox spec must be priced before any spend (ADR-0006)`,
+    );
+    return 2;
+  }
   if (args.resumeId !== undefined && args.artifactDir === undefined) {
     console.error("--resume-id requires --artifact-dir (the run directory to reopen)");
     return 2;
@@ -309,9 +323,6 @@ async function run(args: CliArgs): Promise<number> {
     artifactDir: args.artifactDir ?? null,
     resumeId: args.resumeId ?? null,
   };
-
-  const budget =
-    args.maxSpendUsd !== undefined ? new RunBudget({ maxSpendUsd: args.maxSpendUsd }) : null;
 
   // The artifact store streams cost-enriched attempt rows to results.jsonl and
   // refuses a resume whose configHash (or price-table pin) drifted.
@@ -442,7 +453,16 @@ const cliBudgetOverrides = {
     ? { epochCapMs: parsed.args.epochCapSeconds * 1000 }
     : {}),
 };
+// The spend guard is runtime state, not configuration (it never enters the
+// configHash), and it is created before registration so the agent loop can
+// consult it between turns (ADR-0006: in-flight attempts finish, new work is
+// refused).
+const runBudget =
+  parsed.args.maxSpendUsd !== undefined
+    ? new RunBudget({ maxSpendUsd: parsed.args.maxSpendUsd })
+    : null;
 registerAgenticBenchmarks({
+  ...(runBudget !== null ? { budget: runBudget } : {}),
   ...(Object.keys(cliBudgetOverrides).length > 0 ? { budgets: cliBudgetOverrides } : {}),
 });
 
@@ -451,7 +471,7 @@ if (parsed.args.list) {
   process.exit(0);
 }
 
-run(parsed.args)
+run(parsed.args, runBudget)
   .then((exitCode) => process.exit(exitCode))
   .catch((error: unknown) => {
     console.error(`run failed: ${error instanceof Error ? error.message : String(error)}`);

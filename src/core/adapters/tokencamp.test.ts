@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { AttemptLedger } from "../attempts";
 import { TokencampResolver } from "./tokencamp";
-import { AbortRunError, TransportFailedError } from "../errors";
+import { AbortRunError, ContextOverflowError, TransportFailedError } from "../errors";
 import type { AttemptRecord, GenerateCall, ToolDefinition, Usage } from "../types";
 
 function makeCall(overrides: Partial<GenerateCall> = {}): GenerateCall {
@@ -432,6 +432,25 @@ describe("TokencampResolver retry and abort policy", () => {
       expect(rows[0]!.status).toBe("systemic-error");
       expect(rows[0]!.rawCalls[0]!.error).toBe(`HTTP ${status}: bad request`);
     }
+  });
+
+  test("a 400 context_length_exceeded is an epoch outcome, not a run abort — no retry, status context-limit", async () => {
+    const overflow = jsonResponse(
+      {
+        error: {
+          message: "the request exceeds the model's context window",
+          type: "invalid_request_error",
+          code: "context_length_exceeded",
+        },
+      },
+      400,
+    );
+    const { resolver, calls, rows } = setup([() => Promise.resolve(overflow)]);
+    await expect(resolver.generate(makeCall())).rejects.toThrow(ContextOverflowError);
+    // Retrying cannot shrink the conversation: exactly one call, no backoff.
+    expect(calls).toHaveLength(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("context-limit");
   });
 
   test("treats a request timeout as transport and retries", async () => {

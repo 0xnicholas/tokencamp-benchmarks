@@ -312,6 +312,34 @@ describe("agentic_repo_task benchmark — registration and wiring", () => {
     expect(host.created.filter((name) => name.startsWith("tokencamp-verify-"))).toHaveLength(2);
   });
 
+  test("the spend guard reaches the loop: at the cap no model call is made, the epoch still records and verifies", async () => {
+    const host = fakeHost();
+    const rows: AttemptRecord[] = [];
+    const ledger = new AttemptLedger({ onAttempt: (record) => rows.push(record) });
+    const resolver = new FakeResolver(ledger, LOOP_MESSAGES);
+    const benchmark = createAgenticRepoTaskBenchmark({
+      host,
+      datasetRoot,
+      budget: { exceeded: true },
+    });
+    const outcomes: OutcomeRow[] = [];
+
+    const result = await runBenchmark({
+      benchmark,
+      resolver: resolver as never,
+      model: "fake/model",
+      runId: "run-budget",
+      epochs: 1,
+      onOutcome: (row) => outcomes.push(row),
+    });
+
+    expect(result.status).toBe("completed");
+    expect(resolver.messagesSeen).toHaveLength(0);
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes[0]!.content).toBe(PATCH_TEXT);
+    expect(rows.map((row) => row.stopReason)).toEqual(["spend-cap", "spend-cap"]);
+  });
+
   test("verification runs in a fresh container, never the loop container", async () => {
     const host = fakeHost();
     const ledger = new AttemptLedger();

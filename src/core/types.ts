@@ -108,7 +108,7 @@ export interface SpendGuard {
 }
 
 /** Status of one attempt: the resolver's granularity, finer than the runner's OutcomeStatus. */
-export type AttemptStatus = "ok" | "transport-failed" | "systemic-error";
+export type AttemptStatus = "ok" | "transport-failed" | "systemic-error" | "context-limit";
 
 /**
  * One billed sandbox tool execution inside an Agent Loop epoch (ADR-0007):
@@ -264,6 +264,8 @@ export type AttemptStopReason =
   | "turn-cap"
   | "tool-call-cap"
   | "epoch-clock"
+  | "spend-cap"
+  | "context-limit"
   | "transport-failed"
   | "aborted";
 

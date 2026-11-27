@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { PriceTableError, loadPriceTable } from "./prices";
+import { PriceTableError, assertSandboxSpecPriced, loadPriceTable } from "./prices";
 import type { ToolCallMetering, Usage } from "./types";
 
 const REAL_TABLE = "prices/prices.json";
@@ -108,6 +108,19 @@ describe("PriceTable.costFor", () => {
   test("an unknown model id refuses to price — a score without cost violates the destination", async () => {
     const { table } = await loadPriceTable(REAL_TABLE);
     expect(() => table.costFor("forge/some-virtual-id", usage())).toThrow(PriceTableError);
+  });
+});
+
+describe("assertSandboxSpecPriced (the CLI startup gate)", () => {
+  test("a priced spec passes, a tool-free configuration passes, an unpriced spec refuses before any spend", async () => {
+    const { table } = await loadPriceTable(REAL_TABLE);
+    expect(() => assertSandboxSpecPriced(table, "docker:4cpu:16gb")).not.toThrow();
+    // Single-shot and model benchmarks carry no sandbox at all.
+    expect(() => assertSandboxSpecPriced(table, null)).not.toThrow();
+    expect(() => assertSandboxSpecPriced(table, undefined)).not.toThrow();
+    // A missing pin must fail at startup, long before the first attempt row
+    // would try (and fail) to price its tool cost after spending.
+    expect(() => assertSandboxSpecPriced(table, "docker:8cpu:32gb")).toThrow(PriceTableError);
   });
 });
 

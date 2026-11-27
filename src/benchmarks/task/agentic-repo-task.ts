@@ -49,6 +49,7 @@ import type {
   BenchmarkInstance,
   InstanceContext,
   InstanceOutcome,
+  SpendGuard,
 } from "../../core/types";
 
 /**
@@ -74,6 +75,12 @@ export interface AgenticSandboxHost {
 export interface AgenticBenchmarkOptions {
   /** CLI-overridable loop budgets (loop form only); defaults are ADR-0007's. */
   readonly budgets?: Partial<AgentLoopBudgets>;
+  /**
+   * The run-level spend guard (ADR-0006), checked between the loop's turns so
+   * one epoch cannot spend past `--max-spend-usd` in flight. Runtime state,
+   * never part of the configuration snapshot (it does not change what runs).
+   */
+  readonly budget?: SpendGuard;
   /** Container layer; default is the Docker CLI wrapper. */
   readonly host?: AgenticSandboxHost;
   /** Dataset root; default "datasets". */
@@ -214,6 +221,7 @@ export function createAgenticRepoTaskBenchmark(options: AgenticBenchmarkOptions 
           tools: AGENTIC_TOOL_DEFINITIONS,
           budgets,
           sandboxSpec: SANDBOX_SPEC_V1,
+          ...(options.budget !== undefined ? { budget: options.budget } : {}),
           extractOutput: () => extractOutcomePatch(patchSandbox, agentic.initial_state.base_commit),
         });
         return {

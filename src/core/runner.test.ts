@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AbortRunError, TransportFailedError } from "./errors";
+import { AbortRunError, ContextOverflowError, TransportFailedError } from "./errors";
 import { RunBudget } from "./budget";
 import { runBenchmark } from "./runner";
 import type {
@@ -12,7 +12,7 @@ import type {
 
 function makeFakeResolver(
   options: {
-    failFor?: (call: GenerateCall) => "transport" | "abort" | null;
+    failFor?: (call: GenerateCall) => "transport" | "abort" | "overflow" | null;
     latencyFor?: (call: GenerateCall) => number;
   } = {},
 ): { resolver: GenerationResolver; calls: GenerateCall[]; maxInFlight: () => number } {
@@ -34,6 +34,13 @@ function makeFakeResolver(
         }
         if (fail === "abort") {
           throw new AbortRunError("systemic provider error", call.instanceId, call.epoch);
+        }
+        if (fail === "overflow") {
+          throw new ContextOverflowError(
+            "HTTP 400: context_length_exceeded",
+            call.instanceId,
+            call.epoch,
+          );
         }
         return {
           content: `content for ${call.instanceId} epoch ${call.epoch}`,
@@ -705,6 +712,35 @@ describe("runBenchmark", () => {
 
     expect(result.status).toBe("completed");
     expect(outputs.every((output) => output === null)).toBe(true);
+    expect(events).toEqual(["one:transport-failed", "two:transport-failed"]);
+  });
+
+  test("a context overflow is a row, not a run abort — every instance still runs and verifies", async () => {
+    const fake = makeFakeResolver({ failFor: () => "overflow" });
+    const benchmark = makeFakeBenchmark({
+      verifyOutcome: async (_instance, outcome) => ({
+        verifier: "mbpp_unit_tests",
+        gate: false,
+        score: 0,
+        detail: { outcome: outcome.status },
+      }),
+    });
+
+    const events: string[] = [];
+    const result = await runBenchmark({
+      benchmark,
+      resolver: fake.resolver,
+      model: "zhipu/glm-5.3",
+      runId: "run-1",
+      epochs: 1,
+      onVerification: (row, verification) => {
+        events.push(`${row.instanceId}:${(verification.detail as { outcome: string }).outcome}`);
+      },
+    });
+
+    // A single unserviceable instance (its prompt alone exceeds the window)
+    // must never cost the run its remaining instances.
+    expect(result.status).toBe("completed");
     expect(events).toEqual(["one:transport-failed", "two:transport-failed"]);
   });
 

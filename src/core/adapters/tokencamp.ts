@@ -1,5 +1,10 @@
 import { AttemptLedger, attemptScopeKey } from "../attempts";
-import { AbortRunError, ResolverConfigError, TransportFailedError } from "../errors";
+import {
+  AbortRunError,
+  ContextOverflowError,
+  ResolverConfigError,
+  TransportFailedError,
+} from "../errors";
 import type {
   AttemptRawCall,
   AttemptScope,
@@ -306,6 +311,34 @@ export class TokencampResolver implements GenerationResolver {
         const detail = await response.text().catch(() => "");
         const snippet = detail.slice(0, 200);
         const httpError = `HTTP ${response.status}: ${snippet}`;
+        // A context overflow is terminal for the *conversation*, not for the
+        // run: the gateway answers 400 `context_length_exceeded` (local
+        // pre-check or normalized upstream), and an agent loop is expected to
+        // reach it (ADR-0007 has no token cap). No retry — retrying cannot
+        // shrink the conversation — and no run abort: the loop concludes the
+        // epoch, the runner records it for tool-free calls.
+        if (response.status === 400 && /context_length_exceeded/i.test(detail)) {
+          this.#recordTry(
+            call,
+            {
+              traceId,
+              status: "context-limit",
+              generationId: null,
+              usage: ZERO_USAGE,
+              latencyMs: performance.now() - startedAt,
+              cfRay: headerOr(response.headers, "cf-ray"),
+              xRequestId: headerOr(response.headers, "x-request-id"),
+              settledGeneration: null,
+              error: httpError,
+            },
+            null,
+          );
+          throw new ContextOverflowError(
+            `tokencamp returned HTTP 400 context_length_exceeded for ${call.instanceId} epoch ${call.epoch}: ${snippet}`,
+            call.instanceId,
+            call.epoch,
+          );
+        }
         if (classification === "systemic") {
           this.#recordTry(
             call,
@@ -345,7 +378,7 @@ export class TokencampResolver implements GenerationResolver {
         );
         lastError = `HTTP ${response.status}`;
       } catch (error) {
-        if (error instanceof AbortRunError) {
+        if (error instanceof AbortRunError || error instanceof ContextOverflowError) {
           throw error;
         }
         this.#recordTry(

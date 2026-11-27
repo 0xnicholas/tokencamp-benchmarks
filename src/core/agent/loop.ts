@@ -20,13 +20,14 @@
  * is billed — never special-cased, never a crash (ADR-0007).
  */
 
-import { AbortRunError, TransportFailedError } from "../errors";
+import { AbortRunError, ContextOverflowError, TransportFailedError } from "../errors";
 import type {
   AttemptStatus,
   AttemptStopReason,
   ChatMessage,
   GenerateCall,
   GenerationResolver,
+  SpendGuard,
   ToolCallMetering,
   ToolDefinition,
   Usage,
@@ -88,6 +89,12 @@ export interface AgentLoopInput {
   readonly budgets: AgentLoopBudgets;
   /** Which sandbox spec prices this epoch's toolCalls (ADR-0006); null = tool-free. */
   readonly sandboxSpec: string | null;
+  /**
+   * The run-level spend guard (ADR-0006): checked between turns, so one epoch
+   * cannot spend its way past `--max-spend-usd` while in flight. The guard
+   * only refuses *new* work — the epoch still closes, extracts, and verifies.
+   */
+  readonly budget?: SpendGuard;
   /**
    * Produces the attempt's output just before the attempt row closes — the
    * working-tree patch extraction (ADR-0007 "Outcome artifact"). Skipped when
@@ -235,6 +242,12 @@ export async function driveAgentLoop(input: AgentLoopInput): Promise<AgentLoopRe
   try {
     for (let turn = 1; turn <= input.budgets.turnCap; turn++) {
       ensureNotAborted();
+      if (input.budget?.exceeded) {
+        // The run reached --max-spend-usd: refuse the next turn (the #13 guard's
+        // in-flight rule), but the epoch still concludes and verifies.
+        stopReason = "spend-cap";
+        break;
+      }
       if (epochClockExceeded()) {
         stopReason = "epoch-clock";
         break;
@@ -300,6 +313,13 @@ export async function driveAgentLoop(input: AgentLoopInput): Promise<AgentLoopRe
     // Fell out of the turn loop: the model still wanted to work at the cap.
     stopReason ??= "turn-cap";
   } catch (error) {
+    if (error instanceof ContextOverflowError) {
+      // The conversation outgrew the model's window. ADR-0007 sets no token cap,
+      // so this is the epoch's outcome, not a run failure: close with the patch
+      // from whatever work happened and let verification grade it.
+      stopReason = "context-limit";
+      return await close();
+    }
     if (error instanceof TransportFailedError) {
       // Transport gave out mid-loop: the epoch still concludes — row closed
       // with the patch extracted from whatever work happened (never dropped).
