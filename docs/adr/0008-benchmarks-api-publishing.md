@@ -39,3 +39,32 @@ Decisions made while implementing the assembler (`src/core/report/`, `scripts/as
 - **Runs index entries** gain two additive fields beyond ADR-0008's `{runId, date, gitSha, configHash, reportUrl}`: `layer` and `benchmarkId`, so consumers route a report into the right leaderboard tab without fetching every `report.json`.
 - **CI ordering enforced, not assumed**: the assembler verifies the run's evidence files are already copied into the publish tree and byte-identical (sha256) to the artifact source before writing anything — a report whose evidence links 404 or disagrees with the source is refused. Copy evidence → then assemble.
 - **Refusals (loud, no payload)**: summary/manifest across different runs or disagreeing configHashes; a model-layer run with no `scores` block; a model outside the pinned matrix; a model-layer summary covering several models (run-level scores cannot be attributed per model); a `runs.json` duplicate runId, unsupported format version, or malformed body; `report.json` payload shape changes are caught by a whole-payload literal test.
+
+## Amendment (2026-11-28, report-assembler wrap-up #21)
+
+The wrap-up check (full suite, typecheck, lint, format, datasets green at HEAD) found nine defects under the fixtures — three on the publish path, six in the payload's own claims — plus one latent inconsistency, all fixed. The publish path now refuses before it writes and writes atomically; the payload refuses unsupported shapes and no longer publishes statements its numbers do not support.
+
+Publish integrity (`scripts/assemble-report.ts`, `runs-index.ts`, new `atomic-write.ts`):
+
+- **A refused publish could rewrite a published report.** The assembler wrote `report.json` *before* appending `runs.json`, so publishing the same run twice overwrote the already-published report (new `generatedAt`) and only then exited 2 on the duplicate — "a run publishes exactly once" held for the index alone. The duplicate/index check now runs before every write: a refused publish writes nothing, and the published report's bytes and inode stay untouched.
+- **Writes were not atomic.** `writeFileSync` truncates in place: a crash mid-write leaves a truncated `runs.json`, which every later append then refuses forever (no repair path), or a truncated `report.json` served as the contract. Both artifacts now go to a same-directory temp file and rename over the target (POSIX-atomic).
+- **A renamed/copied run directory published a stranded report.** The report is written under `--run-id` but indexed under `manifest.runId`; when they disagreed the report landed at a URL nothing listed, and the index's `reportUrl` 404'd. The assembler now refuses a manifest whose `runId` disagrees with the run id, before writing.
+
+Payload truth (`src/core/report/payload.ts`):
+
+- **The summary was not version-gated.** The manifest was; the summary was not. A `format_version: 2` summary published a v1 payload derived from fields the assembler does not understand, and a summary missing `configs` (or a group's `money`) crashed with a `TypeError` — exit 1 and a stack trace instead of a refusal. `requireSummary`/`requireMoney`/`requireGroup` refuse loudly, and an unsupported summary version joins the refusal list. (The malformed scores block got the same gate: it previously published a model entry with `undefined` fields dropped by `JSON.stringify`.)
+- **A layer-less manifest published an empty payload.** `configSnapshot.layer` outside `task|model` rendered `header: null, taskLayer: null, modelLayer: null` and put the bogus layer on the index entry; it is now refused.
+- **The tier-exclusion suggestion mispriced the exclusion when tiers do not partition the run.** `byDifficultyTier` skips rows with a null tier, so the remaining tiers' own spend ÷ effective is not "the run minus the excluded tier". The published CPET was wrong by the untiered share. The suggestion now subtracts the excluded tier from the run's aggregates — identical numbers when the tiers partition (as every fixture had), correct when they do not.
+- **The domination sentence was false at equal quality.** Domination is quality ≥ and CPET ≤ with one strict; the message always said "higher quality (0.900 vs 0.900)" for the equal-quality case, which is reachable whenever two configurations pass every attempt. The message now names the axis that is actually better.
+- **Exact ties were dropped from the frontier** although the documented rule (one strict improvement required) makes them non-dominated, and the tie silently produced a bogus domination claim. Ties now stay on the frontier.
+- **The spend split counted unverified spend as gate-passing.** `wasteShare` excludes unverified spend from both sides, but `1 − wasteShare` was labelled gate-passing. The share now nets the unverified spend out; runs with no unverified spend are unchanged.
+
+Latent: **the multi-type header named the wrong task type** — the headline's `taskType` read `entries[0]` rather than the flagship config's type. A run carries one benchmark id, so it could not fire today; fixed because the payload is deliberately plural-shaped.
+
+Findings that are decisions, not defects:
+
+- **Every pinned dataset carries `difficulty: null`** (SWE-bench Lite is pre-calibration, ADR-0003), so `byDifficultyTier` is `{}` in every real run and the per-tier diagnosis and tier-exclusion suggestion are inert until calibration (#26). The rules are exercised only by synthetic fixtures and will start firing when tiers land; no fake tier facts are emitted meanwhile.
+- **`latest` means "last appended", not "newest by date"** — backfilling an older run moves the pointer backwards. Append order is publish order.
+- **`generatedAt` is wall-clock**, so `report.json` is not byte-reproducible across assemblies. The payload shape (not its bytes) is pinned by the schema test; the duplicate-publish refusal is what keeps a published report from being regenerated.
+- **Header `effectiveTasks` is run-wide.** The prototype's KPI card shows the flagship configuration's effective tasks against the run's best; the payload keeps the honest run-wide number and carries per-config `effectiveTasks` in the task layer, so www can render the ratio without a schema change.
+- **Config ordering inherits `summary.configs` insertion order** (row append order, concurrency-dependent). Harmless at one configuration per run; array order is not part of the contract.
