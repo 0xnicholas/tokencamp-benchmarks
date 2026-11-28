@@ -14,7 +14,8 @@
     "check": "bun run typecheck && bun run lint && bun run format:check && bun run datasets:validate",
     "datasets:fetch": "bun scripts/fetch-datasets.ts",
     "datasets:pin-digests": "bun scripts/fetch-datasets.ts --pin-digests",
-    "datasets:validate": "bun scripts/validate-datasets.ts"
+    "datasets:validate": "bun scripts/validate-datasets.ts",
+    "report:assemble": "bun scripts/assemble-report.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

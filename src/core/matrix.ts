@@ -15,3 +15,8 @@ export function isModelInMatrix(modelId: string): boolean {
 export function matrixModelIds(): readonly string[] {
   return [...MATRIX_IDS].sort();
 }
+
+/** Model id → Price Tier ("Budget" | "Standard" | "Premium"); undefined outside the matrix. */
+export function matrixTierOf(modelId: string): string | undefined {
+  return matrix.models.find((model) => model.id === modelId)?.tier;
+}
