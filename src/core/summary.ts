@@ -7,7 +7,8 @@ import type {
   SettleFlag,
 } from "./types";
 
-const SUMMARY_FORMAT_VERSION = 1;
+/** The summary.json format version (ADR-0005/0006 aggregates). */
+export const SUMMARY_FORMAT_VERSION = 1;
 
 export type GroupKey = string;
 

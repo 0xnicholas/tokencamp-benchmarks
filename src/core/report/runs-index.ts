@@ -1,5 +1,6 @@
-import { mkdirSync, readFileSync, writeFileSync, existsSync } from "node:fs";
+import { mkdirSync, readFileSync, existsSync } from "node:fs";
 import path from "node:path";
+import { writeFileAtomic } from "./atomic-write";
 
 /** Runs-index problems that must refuse the append loudly (never clobber). */
 export class RunIndexError extends Error {
@@ -35,7 +36,13 @@ export interface RunIndex {
   readonly runs: readonly RunIndexEntry[];
 }
 
-function readIndex(publishDir: string): RunIndex | null {
+/**
+ * Reads and validates `/runs.json`; null when the index does not exist yet.
+ * Exported so a publisher can refuse a duplicate run *before* writing anything
+ * (appendRunIndex re-reads and stays the authority). Throws RunIndexError on a
+ * malformed or unsupported index — never repairs, never clobbers.
+ */
+export function readRunIndex(publishDir: string): RunIndex | null {
   const indexPath = path.join(publishDir, "runs.json");
   if (!existsSync(indexPath)) {
     return null;
@@ -66,7 +73,7 @@ function readIndex(publishDir: string): RunIndex | null {
  * and `latest` advances to the appended run. Creates the index on first append.
  */
 export function appendRunIndex(publishDir: string, newEntry: RunIndexEntry): RunIndex {
-  const index = readIndex(publishDir);
+  const index = readRunIndex(publishDir);
   const runs = index === null ? [] : [...index.runs];
   if (runs.some((existing) => existing.runId === newEntry.runId)) {
     throw new RunIndexError(
@@ -80,6 +87,8 @@ export function appendRunIndex(publishDir: string, newEntry: RunIndexEntry): Run
     runs,
   };
   mkdirSync(publishDir, { recursive: true });
-  writeFileSync(path.join(publishDir, "runs.json"), `${JSON.stringify(updated, null, 2)}\n`);
+  // Atomic: a crash mid-write must not leave a truncated index — the next
+  // append would refuse the malformed body forever (no repair path).
+  writeFileAtomic(path.join(publishDir, "runs.json"), `${JSON.stringify(updated, null, 2)}\n`);
   return updated;
 }

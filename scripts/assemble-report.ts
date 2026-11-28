@@ -1,8 +1,14 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { assembleReportPayload, ReportError } from "../src/core/report/payload";
-import { appendRunIndex, RunIndexError, type RunIndexEntry } from "../src/core/report/runs-index";
+import {
+  appendRunIndex,
+  readRunIndex,
+  RunIndexError,
+  type RunIndexEntry,
+} from "../src/core/report/runs-index";
+import { writeFileAtomic } from "../src/core/report/atomic-write";
 import { matrixTierOf } from "../src/core/matrix";
 
 /**
@@ -18,6 +24,11 @@ import { matrixTierOf } from "../src/core/matrix";
  * (sha256) against the artifact source before publishing, because a report
  * whose evidence links 404 or disagrees with the source violates the API's
  * every-score-links-to-evidence discipline.
+ *
+ * Every refusal happens before the first write (duplicate run, evidence
+ * mismatch, run-id disagreement, malformed artifacts), and the two writes it
+ * does make are atomic: a refused publish leaves the publish tree untouched,
+ * and an interrupted one leaves a whole file, never a truncated contract.
  */
 
 const USAGE = `Usage: bun run report:assemble -- --artifact-dir <dir> --publish-dir <dir> --run-id <id>
@@ -73,6 +84,26 @@ function assemble(args: CliArgs): number {
     return 2;
   }
 
+  // A run publishes exactly once. The duplicate check runs before anything is
+  // written, so a refused publish cannot rewrite the already-published
+  // report.json (appendRunIndex re-checks and stays the authority; this is
+  // about ordering, not about trusting the early read).
+  try {
+    const existing = readRunIndex(publishDir);
+    if (existing?.runs.some((entry) => entry.runId === runId)) {
+      console.error(
+        `✗ run ${runId} is already in the runs index — a run publishes once; nothing written`,
+      );
+      return 2;
+    }
+  } catch (error) {
+    if (error instanceof RunIndexError) {
+      console.error(`✗ ${error.message}`);
+      return 2;
+    }
+    throw error;
+  }
+
   const artifactRunDir = path.join(artifactDir, runId);
   const manifestPath = path.join(artifactRunDir, "manifest.json");
   const summaryPath = path.join(artifactRunDir, "summary.json");
@@ -121,16 +152,32 @@ function assemble(args: CliArgs): number {
     return 2;
   }
 
+  // The run identity is the artifact directory, the manifest, the report URL
+  // and the index entry at once. A copied/renamed run directory would publish
+  // the report under one id while the index (and the payload) name another —
+  // a 404 from the API. Refuse rather than publish a stranded report.
+  const manifestRunId = (manifest as { runId?: unknown } | null)?.runId;
+  if (typeof manifestRunId === "string" && manifestRunId !== runId) {
+    console.error(
+      `✗ run ${runId}: the artifact directory holds run ${manifestRunId}'s manifest.json — the run id, its manifest and its URL must agree; nothing written`,
+    );
+    return 2;
+  }
+
   try {
     const payload = assembleReportPayload({
       manifest,
-      summary: summary as Parameters<typeof assembleReportPayload>[0]["summary"],
+      summary,
       tierOf: matrixTierOf,
       generatedAt: new Date().toISOString(),
       hasVerifications: evidenceFiles.includes("verifications.jsonl"),
     });
     mkdirSync(publishRunDir, { recursive: true });
-    writeFileSync(path.join(publishRunDir, "report.json"), `${JSON.stringify(payload, null, 2)}\n`);
+    // Atomic: a half-written report.json would be served as the API contract.
+    writeFileAtomic(
+      path.join(publishRunDir, "report.json"),
+      `${JSON.stringify(payload, null, 2)}\n`,
+    );
 
     const entry: RunIndexEntry = {
       runId: payload.runId,

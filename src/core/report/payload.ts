@@ -1,5 +1,5 @@
 import type { BenchmarkLayer, RunLevelScore, RunParams } from "../types";
-import type { RunSummary, SummaryGroup } from "../summary";
+import { SUMMARY_FORMAT_VERSION, type RunSummary, type SummaryGroup } from "../summary";
 
 /** Payload-shape or input problems that must refuse the assembly loudly. */
 export class ReportError extends Error {
@@ -127,10 +127,12 @@ function splitConfigKey(key: string): { benchmarkId: string; model: string } {
 
 /**
  * The quality–CPET Pareto frontier: a config is dominated when another config
- * of the same task type has quality ≥ its quality at CPET ≤ its CPET (one
- * strict). Sweep quality-descending (ties → cheaper first), keeping configs
- * whose CPET undercuts everything of higher quality. Configs with no CPET
- * (nothing effective) cannot sit on a cost frontier.
+ * of the same task type has quality ≥ its quality at CPET ≤ its CPET, with at
+ * least one strict — so an exact duplicate point is non-dominated (both stay),
+ * and a config is dropped only for a genuine improvement. Sweep
+ * quality-descending (ties → cheaper first), keeping configs whose CPET
+ * undercuts everything of higher quality. Configs with no CPET (nothing
+ * effective) cannot sit on a cost frontier.
  */
 function paretoFrontier(
   configs: readonly { model: string; qualityScore: number | null; cpetUsd: number | null }[],
@@ -140,10 +142,16 @@ function paretoFrontier(
     .sort((a, b) => b.qualityScore! - a.qualityScore! || a.cpetUsd! - b.cpetUsd!);
   const frontier = new Set<string>();
   let bestCpet = Number.POSITIVE_INFINITY;
+  let bestQuality = Number.NEGATIVE_INFINITY;
   for (const c of ranked) {
-    if (c.cpetUsd! < bestCpet) {
+    const cpet = c.cpetUsd!;
+    const quality = c.qualityScore!;
+    // Strictly cheaper than everything of higher quality, or an exact tie with
+    // the point that set the bar (equal quality at equal CPET: neither dominates).
+    if (cpet < bestCpet || (cpet === bestCpet && quality === bestQuality)) {
       frontier.add(c.model);
-      bestCpet = c.cpetUsd!;
+      bestCpet = cpet;
+      bestQuality = quality;
     }
   }
   return frontier;
@@ -188,8 +196,14 @@ function generateDiagnosis(
   const lines: string[] = [];
   const { money } = group;
   if (money.attempts > 0 && money.wasteShare !== null) {
+    // wasteShare does not count unverified spend on either side: the
+    // gate-passing share must net it out too, or the three buckets would not
+    // add up to the run's total (the unverified line below discloses it).
+    const unverifiedShare =
+      money.totalSpendUsd > 0 ? money.unverifiedSpendUsd / money.totalSpendUsd : 0;
+    const gateShare = Math.max(0, 1 - money.wasteShare - unverifiedShare);
     lines.push(
-      `Spend split: ${((1 - money.wasteShare) * 100).toFixed(1)}% on gate-passing attempts · ${(money.wasteShare * 100).toFixed(1)}% on failed attempts and retries.`,
+      `Spend split: ${(gateShare * 100).toFixed(1)}% on gate-passing attempts · ${(money.wasteShare * 100).toFixed(1)}% on failed attempts and retries.`,
     );
   }
   if (money.effectiveTasks > 0) {
@@ -260,23 +274,27 @@ function generateSuggestions(
     worst !== undefined &&
     rest.length > 0 &&
     group.money.cpetUsd !== null &&
-    worst[1].money.cpetUsd! >= 2 * Math.min(...rest.map(([, rg]) => rg.money.cpetUsd!)) &&
-    rest.some(([, rg]) => rg.money.effectiveTasks > 0)
+    worst[1].money.cpetUsd! >= 2 * Math.min(...rest.map(([, rg]) => rg.money.cpetUsd!))
   ) {
-    const restSpend = rest.reduce((sum, [, rg]) => sum + rg.money.totalSpendUsd, 0);
-    const restEff = rest.reduce((sum, [, rg]) => sum + rg.money.effectiveTasks, 0);
-    const restCpet = restSpend / restEff;
-    const drop = 1 - restCpet / group.money.cpetUsd;
-    suggestions.push(
-      `Excluding the ${worst[0]} tier drops CPET from ${money2(group.money.cpetUsd)} to ${money2(restCpet)} (−${(drop * 100).toFixed(1)}%): the remaining tiers (${rest
-        .map(([tier]) => tier)
-        .sort(
-          (a, b) =>
-            TIER_ORDER.indexOf(a as (typeof TIER_ORDER)[number]) -
-            TIER_ORDER.indexOf(b as (typeof TIER_ORDER)[number]),
-        )
-        .join(", ")}) carry the effective tasks.`,
-    );
+    // Excluding the tier keeps everything else — untiered rows included — so
+    // the post-exclusion CPET comes from the run's aggregates minus the
+    // excluded tier, not from a tier sum that can omit untiered spend/tasks.
+    const remainingSpend = group.money.totalSpendUsd - worst[1].money.totalSpendUsd;
+    const remainingEffective = group.money.effectiveTasks - worst[1].money.effectiveTasks;
+    if (remainingEffective > 0 && remainingSpend > 0) {
+      const restCpet = remainingSpend / remainingEffective;
+      const drop = 1 - restCpet / group.money.cpetUsd;
+      suggestions.push(
+        `Excluding the ${worst[0]} tier drops CPET from ${money2(group.money.cpetUsd)} to ${money2(restCpet)} (−${(drop * 100).toFixed(1)}%): the remaining tiers (${rest
+          .map(([tier]) => tier)
+          .sort(
+            (a, b) =>
+              TIER_ORDER.indexOf(a as (typeof TIER_ORDER)[number]) -
+              TIER_ORDER.indexOf(b as (typeof TIER_ORDER)[number]),
+          )
+          .join(", ")}) carry the effective tasks.`,
+      );
+    }
   }
 
   // Frontier domination: for each dominated config, name the frontier config
@@ -298,12 +316,73 @@ function generateSuggestions(
       )
       .sort((a, b) => b.qualityScore! - a.qualityScore! || a.cpetUsd! - b.cpetUsd!)[0];
     if (dominator !== undefined) {
+      // Domination is quality ≥ and CPET ≤ with one strict: say which axis is
+      // actually better — "higher quality (0.900 vs 0.900)" would be false.
+      const qualityClause =
+        dominator.qualityScore! === dominated.qualityScore!
+          ? `equal quality (${dominator.qualityScore!.toFixed(3)})`
+          : `higher quality (${dominator.qualityScore!.toFixed(3)} vs ${dominated.qualityScore!.toFixed(3)})`;
+      const cpetClause =
+        dominator.cpetUsd! === dominated.cpetUsd!
+          ? `equal CPET (${money2(dominator.cpetUsd!)})`
+          : `lower CPET (${money2(dominator.cpetUsd!)} vs ${money2(dominated.cpetUsd!)})`;
       suggestions.push(
-        `${dominator.model} dominates ${dominated.model} — higher quality (${dominator.qualityScore!.toFixed(3)} vs ${dominated.qualityScore!.toFixed(3)}) at lower CPET (${money2(dominator.cpetUsd!)} vs ${money2(dominated.cpetUsd!)}); dropping the dominated config costs no quality.`,
+        `${dominator.model} dominates ${dominated.model} — ${qualityClause} at ${cpetClause}; dropping the dominated config costs no quality.`,
       );
     }
   }
   return suggestions;
+}
+
+function requireMoney(value: unknown, what: string): void {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new ReportError(
+      `${what} is not a money aggregate — refusing to assemble from a malformed summary`,
+    );
+  }
+  const money = value as Record<string, unknown>;
+  for (const field of [
+    "attempts",
+    "effectiveTasks",
+    "totalSpendUsd",
+    "unverifiedSpendUsd",
+  ] as const) {
+    if (typeof money[field] !== "number") {
+      throw new ReportError(`${what}.${field} is missing or not a number — refusing to assemble`);
+    }
+  }
+  if (money.wasteShare !== null && typeof money.wasteShare !== "number") {
+    throw new ReportError(`${what}.wasteShare is neither a number nor null — refusing to assemble`);
+  }
+  if (
+    money.settleCoverage === null ||
+    typeof money.settleCoverage !== "object" ||
+    Array.isArray(money.settleCoverage)
+  ) {
+    throw new ReportError(`${what}.settleCoverage is missing — refusing to assemble`);
+  }
+}
+
+function requireGroup(value: unknown, what: string): SummaryGroup {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new ReportError(
+      `${what} is not a summary group — refusing to assemble from a malformed summary`,
+    );
+  }
+  const group = value as SummaryGroup;
+  if (group.money === null || typeof group.money !== "object" || Array.isArray(group.money)) {
+    throw new ReportError(
+      `${what}.money is missing — refusing to assemble from a malformed summary`,
+    );
+  }
+  requireMoney(group.money, `${what}.money`);
+  if (
+    group.quality !== null &&
+    (typeof group.quality !== "object" || Array.isArray(group.quality))
+  ) {
+    throw new ReportError(`${what}.quality is neither an object nor null — refusing to assemble`);
+  }
+  return group;
 }
 
 function buildTaskLayerEntry(
@@ -315,17 +394,17 @@ function buildTaskLayerEntry(
     .filter(([key]) => splitConfigKey(key).benchmarkId === taskType)
     .map(([key, groupValue]) => {
       const { model } = splitConfigKey(key);
+      const group = requireGroup(groupValue, `summary.configs["${key}"]`);
       return {
         model,
-        qualityScore: groupValue.quality?.meanQualityScore ?? null,
-        taskSuccessRate: groupValue.quality?.taskSuccessRate ?? null,
-        reliability: groupValue.quality?.reliability ?? null,
-        cpetUsd: groupValue.money.cpetUsd === null ? null : round4(groupValue.money.cpetUsd),
-        totalSpendUsd: round4(groupValue.money.totalSpendUsd),
-        effectiveTasks: groupValue.money.effectiveTasks,
-        attempts: groupValue.money.attempts,
-        wasteShare:
-          groupValue.money.wasteShare === null ? null : round4(groupValue.money.wasteShare),
+        qualityScore: group.quality?.meanQualityScore ?? null,
+        taskSuccessRate: group.quality?.taskSuccessRate ?? null,
+        reliability: group.quality?.reliability ?? null,
+        cpetUsd: group.money.cpetUsd === null ? null : round4(group.money.cpetUsd),
+        totalSpendUsd: round4(group.money.totalSpendUsd),
+        effectiveTasks: group.money.effectiveTasks,
+        attempts: group.money.attempts,
+        wasteShare: group.money.wasteShare === null ? null : round4(group.money.wasteShare),
         onFrontier: false,
         evidence,
       } satisfies ReportTaskConfig;
@@ -341,17 +420,16 @@ function buildTaskLayerEntry(
   ];
   // byDifficultyTier is run-wide, not per type — tier facts are exact only when
   // the run covers exactly one task type; skipped otherwise, never misattributed.
-  const typeGroup = summary.byTaskType[taskType];
-  if (typeGroup === undefined) {
-    throw new ReportError(
-      `summary.byTaskType has no group for "${taskType}" — refusing to assemble`,
-    );
-  }
+  const typeGroup = requireGroup(summary.byTaskType[taskType], `summary.byTaskType["${taskType}"]`);
   const typeGroups = Object.entries(summary.byTaskType);
   const tierGroups =
-    typeGroups.length === 1 && typeGroup !== undefined
+    typeGroups.length === 1
       ? TIER_ORDER.filter((tier) => summary.byDifficultyTier[tier] !== undefined).map(
-          (tier) => [tier, summary.byDifficultyTier[tier]!] as const,
+          (tier) =>
+            [
+              tier,
+              requireGroup(summary.byDifficultyTier[tier], `summary.byDifficultyTier["${tier}"]`),
+            ] as const,
         )
       : [];
   return {
@@ -391,6 +469,15 @@ function buildModelLayer(
       `model-layer run has no scores block — a model-layer report without its scores would publish an empty model layer, refusing`,
     );
   }
+  if (
+    typeof scores.primary.value !== "number" ||
+    typeof scores.primary.weight !== "number" ||
+    !Array.isArray(scores.runLevel)
+  ) {
+    throw new ReportError(
+      `model-layer run's scores block is not a primary score + run-level metrics — refusing to publish a malformed score`,
+    );
+  }
   const models = new Set(Object.keys(summary.configs).map((key) => splitConfigKey(key).model));
   models.add(modelId);
   if (models.size > 1) {
@@ -428,23 +515,31 @@ function buildHeader(
   // Headline: the highest-quality frontier config across the run's task types
   // (ties → cheapest). A frontier config, so the headline cost is one a
   // customer can actually achieve without losing quality to a dominated config.
-  const frontierConfigs = entries.flatMap((entry) => entry.configs.filter((c) => c.onFrontier));
-  const flagship = [...frontierConfigs].sort(
+  const frontierEntries = entries.flatMap((entry) =>
+    entry.configs
+      .filter((config) => config.onFrontier)
+      .map((config) => ({ taskType: entry.taskType, config })),
+  );
+  const flagship = [...frontierEntries].sort(
     (a, b) =>
-      (b.qualityScore ?? -1) - (a.qualityScore ?? -1) ||
-      (a.cpetUsd ?? Number.POSITIVE_INFINITY) - (b.cpetUsd ?? Number.POSITIVE_INFINITY),
+      (b.config.qualityScore ?? -1) - (a.config.qualityScore ?? -1) ||
+      (a.config.cpetUsd ?? Number.POSITIVE_INFINITY) -
+        (b.config.cpetUsd ?? Number.POSITIVE_INFINITY),
   )[0];
   return {
     headline: {
-      taskType: entries[0]?.taskType ?? fallbackTaskType,
-      cpetUsd: flagship?.cpetUsd ?? null,
-      configModel: flagship?.model ?? null,
-      qualityScore: flagship?.qualityScore ?? null,
+      // The flagship's own type: reading entries[0] would name a different
+      // task type whenever the run covers several and the flagship is not
+      // alphabetically first.
+      taskType: flagship?.taskType ?? entries[0]?.taskType ?? fallbackTaskType,
+      cpetUsd: flagship?.config.cpetUsd ?? null,
+      configModel: flagship?.config.model ?? null,
+      qualityScore: flagship?.config.qualityScore ?? null,
       evidence,
     },
     effectiveTasks: summary.money.effectiveTasks,
     wasteShare: summary.money.wasteShare === null ? null : round4(summary.money.wasteShare),
-    frontierConfigs: frontierConfigs.map((c) => c.model),
+    frontierConfigs: frontierEntries.map(({ config }) => config.model),
     perTypeCpetRange: entries.map((entry) => {
       const cpets = entry.configs.map((c) => c.cpetUsd).filter((c): c is number => c !== null);
       return {
@@ -460,7 +555,7 @@ function buildHeader(
 function requireString(value: unknown, what: string): string {
   if (typeof value !== "string") {
     throw new ReportError(
-      `manifest field ${what} is missing or not a string — refusing to assemble a report from a malformed manifest`,
+      `${what} is missing or not a string — refusing to assemble from a malformed artifact`,
     );
   }
   return value;
@@ -490,11 +585,81 @@ function requireManifest(input: unknown): ReportManifest {
       "manifest configSnapshot.params.epochs is missing — refusing to assemble",
     );
   }
-  requireString(manifest.runId, "runId");
-  requireString(manifest.createdAt, "createdAt");
-  requireString(manifest.configHash, "configHash");
-  requireString((snapshot as { benchmarkId?: unknown }).benchmarkId, "configSnapshot.benchmarkId");
+  requireString(manifest.runId, "manifest runId");
+  requireString(manifest.createdAt, "manifest createdAt");
+  requireString(manifest.configHash, "manifest configHash");
+  requireString(
+    (snapshot as { benchmarkId?: unknown }).benchmarkId,
+    "manifest configSnapshot.benchmarkId",
+  );
+  requireString((snapshot as { model?: unknown }).model, "manifest configSnapshot.model");
+  const layer = (snapshot as { layer?: unknown }).layer;
+  if (layer !== "task" && layer !== "model") {
+    throw new ReportError(
+      `manifest configSnapshot.layer ${String(layer)} is neither "task" nor "model" — refusing to assemble a layer-less report`,
+    );
+  }
+  if (typeof (snapshot as { temperature?: unknown }).temperature !== "number") {
+    throw new ReportError(
+      "manifest configSnapshot.temperature is missing — refusing to assemble from a malformed manifest",
+    );
+  }
+  const gitSha = (snapshot as { gitSha?: unknown }).gitSha;
+  if (gitSha !== null && typeof gitSha !== "string") {
+    throw new ReportError(
+      "manifest configSnapshot.gitSha is neither a string nor null — refusing to assemble",
+    );
+  }
   return manifest;
+}
+
+/**
+ * The assembler consumes summary.json as a versioned contract, not loose JSON:
+ * an unsupported shape must refuse rather than publish a payload derived from
+ * fields it does not understand (the manifest has been version-gated all
+ * along; the summary deserves the same).
+ */
+function requireSummary(input: unknown): RunSummary {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) {
+    throw new ReportError("summary.json did not parse to an object");
+  }
+  const summary = input as RunSummary;
+  if (summary.format_version !== SUMMARY_FORMAT_VERSION) {
+    throw new ReportError(
+      `summary format_version ${String(summary.format_version)} is not supported (expected ${SUMMARY_FORMAT_VERSION}) — refusing to assemble from a summary shape the assembler was not built for`,
+    );
+  }
+  requireString(summary.runId, "summary.runId");
+  requireString(summary.configHash, "summary.configHash");
+  for (const key of ["configs", "byTaskType", "byDifficultyTier"] as const) {
+    const value = summary[key] as unknown;
+    if (value === null || typeof value !== "object" || Array.isArray(value)) {
+      throw new ReportError(
+        `summary.${key} is not an object — refusing to assemble from a malformed summary`,
+      );
+    }
+  }
+  requireMoney(summary.money, "summary.money");
+  if (
+    summary.quality !== null &&
+    (typeof summary.quality !== "object" || Array.isArray(summary.quality))
+  ) {
+    throw new ReportError("summary.quality is neither an object nor null — refusing to assemble");
+  }
+  if (
+    summary.scores !== null &&
+    (typeof summary.scores !== "object" || Array.isArray(summary.scores))
+  ) {
+    throw new ReportError("summary.scores is neither an object nor null — refusing to assemble");
+  }
+  return summary;
+}
+
+/** One task-layer entry per task type, in a stable (sorted) order. */
+function buildTaskLayers(summary: RunSummary, evidence: EvidenceRefs): ReportTaskLayerEntry[] {
+  return Object.keys(summary.byTaskType)
+    .sort()
+    .map((taskType) => buildTaskLayerEntry(taskType, summary, evidence));
 }
 
 /**
@@ -510,14 +675,14 @@ function requireManifest(input: unknown): ReportManifest {
  */
 export function assembleReportPayload(input: {
   readonly manifest: unknown;
-  readonly summary: RunSummary;
+  readonly summary: unknown;
   /** Model id → Price Tier (models/matrix.json); misses are refused loudly. */
   readonly tierOf: (modelId: string) => string | undefined;
   readonly generatedAt: string;
   readonly hasVerifications: boolean;
 }): ReportPayload {
   const manifest = requireManifest(input.manifest);
-  const { summary } = input;
+  const summary = requireSummary(input.summary);
 
   if (summary.runId !== manifest.runId) {
     throw new ReportError(
@@ -532,12 +697,8 @@ export function assembleReportPayload(input: {
 
   const snapshot = manifest.configSnapshot;
   const evidence = evidenceRefs(input.hasVerifications);
-  const taskLayer =
-    snapshot.layer === "task"
-      ? Object.keys(summary.byTaskType)
-          .sort()
-          .map((taskType) => buildTaskLayerEntry(taskType, summary, evidence))
-      : null;
+  // One layer, built once: header and task layer read the same entries.
+  const taskLayer = snapshot.layer === "task" ? buildTaskLayers(summary, evidence) : null;
   const modelLayer =
     snapshot.layer === "model"
       ? buildModelLayer(summary, snapshot.model, input.tierOf, evidence)
@@ -558,11 +719,6 @@ export function assembleReportPayload(input: {
     header:
       taskLayer === null ? null : buildHeader(summary, taskLayer, evidence, snapshot.benchmarkId),
     modelLayer,
-    taskLayer:
-      snapshot.layer === "task"
-        ? Object.keys(summary.byTaskType)
-            .sort()
-            .map((taskType) => buildTaskLayerEntry(taskType, summary, evidence))
-        : null,
+    taskLayer,
   };
 }

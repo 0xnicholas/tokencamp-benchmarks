@@ -992,3 +992,285 @@ describe("assembleReportPayload — task layer", () => {
     expect(config.totalSpendUsd).toBe(100);
   });
 });
+
+describe("assembleReportPayload — wrap-up refusals (malformed input never publishes)", () => {
+  test("an unsupported summary format_version refuses — the payload is built for one summary shape", () => {
+    expect(() =>
+      assembleReportPayload({
+        manifest: taskManifest(),
+        summary: taskSummary({ format_version: 2 }),
+        tierOf,
+        generatedAt: GEN,
+        hasVerifications: true,
+      }),
+    ).toThrow(/summary format_version 2 is not supported/);
+  });
+
+  test("a summary missing its containers refuses cleanly, never a TypeError", () => {
+    const missingConfigs = taskSummary({ configs: undefined });
+    expect(() =>
+      assembleReportPayload({
+        manifest: taskManifest(),
+        summary: missingConfigs,
+        tierOf,
+        generatedAt: GEN,
+        hasVerifications: true,
+      }),
+    ).toThrow(ReportError);
+    const missingTypes = taskSummary({ byTaskType: undefined });
+    expect(() =>
+      assembleReportPayload({
+        manifest: taskManifest(),
+        summary: missingTypes,
+        tierOf,
+        generatedAt: GEN,
+        hasVerifications: true,
+      }),
+    ).toThrow(ReportError);
+  });
+
+  test("a config group without its money aggregate refuses cleanly, never a TypeError", () => {
+    const summary = taskSummary({
+      configs: {
+        "agentic_repo_task|kimi/kimi-k3.1-pro": { attempts: 10 } as unknown as SummaryGroup,
+      },
+    });
+    expect(() =>
+      assembleReportPayload({
+        manifest: taskManifest(),
+        summary,
+        tierOf,
+        generatedAt: GEN,
+        hasVerifications: true,
+      }),
+    ).toThrow(/summary\.configs\["agentic_repo_task\|kimi\/kimi-k3\.1-pro"\]\.money/);
+  });
+
+  test("a manifest layer outside task|model refuses — never a layer-less empty payload", () => {
+    const manifest = taskManifest({
+      configSnapshot: {
+        ...taskManifest().configSnapshot,
+        layer: "benchmark" as never,
+      },
+    });
+    expect(() =>
+      assembleReportPayload({
+        manifest,
+        summary: taskSummary(),
+        tierOf,
+        generatedAt: GEN,
+        hasVerifications: true,
+      }),
+    ).toThrow(/configSnapshot\.layer benchmark is neither "task" nor "model"/);
+  });
+
+  test("a malformed model-layer scores block refuses rather than dropping fields", () => {
+    const manifest = taskManifest({
+      configSnapshot: {
+        ...taskManifest().configSnapshot,
+        benchmarkId: "gpqa_diamond",
+        layer: "model",
+      },
+    });
+    const summary = taskSummary({
+      scores: { primary: { value: 0.9 }, runLevel: [] } as never,
+    });
+    expect(() =>
+      assembleReportPayload({
+        manifest,
+        summary,
+        tierOf,
+        generatedAt: GEN,
+        hasVerifications: false,
+      }),
+    ).toThrow(/scores block is not a primary score/);
+  });
+});
+
+describe("assembleReportPayload — wrap-up payload truth", () => {
+  test("unverified spend is netted out of the gate-passing share, not counted as passing", () => {
+    const patched = money({ unverifiedSpendUsd: 139.2 }); // 10% of the run's $1392
+    const summary = taskSummary({
+      money: patched,
+      byTaskType: { agentic_repo_task: group({ money: patched }) },
+    });
+    const payload = assembleReportPayload({
+      manifest: taskManifest(),
+      summary,
+      tierOf,
+      generatedAt: GEN,
+      hasVerifications: true,
+    });
+    const diagnosis = (payload.taskLayer as Array<Record<string, unknown>>)[0]!
+      .diagnosis as string[];
+    // 100% − 52% failed − 10% unverified = 38% gate-passing.
+    expect(diagnosis[0]).toBe(
+      "Spend split: 38.0% on gate-passing attempts · 52.0% on failed attempts and retries.",
+    );
+  });
+
+  test("domination message names the axis that is actually better (equal quality)", () => {
+    const summary = taskSummary({
+      configs: {
+        "agentic_repo_task|kimi/kimi-k3.1-pro": cfgGroup({
+          attempts: 1000,
+          spend: 900,
+          eff: 450,
+          q: 0.9,
+          gate: 0.9,
+          rel: 0.9,
+          waste: 0.3,
+        }),
+        "agentic_repo_task|minimax/minimax-m3": cfgGroup({
+          attempts: 1000,
+          spend: 1000,
+          eff: 400,
+          q: 0.9,
+          gate: 0.9,
+          rel: 0.9,
+          waste: 0.3,
+        }),
+      },
+      byDifficultyTier: {},
+    });
+    const payload = assembleReportPayload({
+      manifest: taskManifest(),
+      summary,
+      tierOf,
+      generatedAt: GEN,
+      hasVerifications: true,
+    });
+    const entry = (payload.taskLayer as Array<Record<string, unknown>>)[0]!;
+    // Equal quality, lower CPET: "higher quality (0.900 vs 0.900)" would be a lie.
+    expect(entry.suggestions).toEqual([
+      "kimi/kimi-k3.1-pro dominates minimax/minimax-m3 — equal quality (0.900) at lower CPET ($2.00 vs $2.50); dropping the dominated config costs no quality.",
+    ]);
+  });
+
+  test("an exact tie stays on the frontier — neither config dominates the other", () => {
+    const summary = taskSummary({
+      configs: {
+        "agentic_repo_task|kimi/kimi-k3.1-pro": cfgGroup({
+          attempts: 1000,
+          spend: 400,
+          eff: 200,
+          q: 0.8,
+          gate: 0.8,
+          rel: 0.8,
+          waste: 0.2,
+        }),
+        "agentic_repo_task|minimax/minimax-m3": cfgGroup({
+          attempts: 1000,
+          spend: 800,
+          eff: 400,
+          q: 0.8,
+          gate: 0.8,
+          rel: 0.8,
+          waste: 0.2,
+        }),
+      },
+      byDifficultyTier: {},
+    });
+    const payload = assembleReportPayload({
+      manifest: taskManifest(),
+      summary,
+      tierOf,
+      generatedAt: GEN,
+      hasVerifications: true,
+    });
+    const entry = (payload.taskLayer as Array<Record<string, unknown>>)[0]!;
+    expect(entry.frontier).toEqual(["kimi/kimi-k3.1-pro", "minimax/minimax-m3"]);
+    expect(entry.suggestions).toEqual([]);
+  });
+
+  test("tier-exclusion CPET keeps the untiered rows it does not exclude", () => {
+    // Tiers sum to $400/45 effective; the run is $500/50 — the untiered
+    // $100/5 stays in the run after excluding hard, so the post-exclusion CPET
+    // is 200/45, not the remaining tiers' own 100/40.
+    const summary = taskSummary({
+      byTaskType: {
+        agentic_repo_task: cfgGroup({
+          attempts: 100,
+          spend: 500,
+          eff: 50,
+          q: 0.4,
+          gate: 0.4,
+          rel: 0.4,
+          waste: 0.4,
+        }),
+      },
+      byDifficultyTier: {
+        easy: cfgGroup({
+          attempts: 20,
+          spend: 100,
+          eff: 40,
+          q: 0.9,
+          gate: 0.9,
+          rel: 0.9,
+          waste: 0.1,
+        }),
+        hard: cfgGroup({
+          attempts: 60,
+          spend: 300,
+          eff: 5,
+          q: 0.2,
+          gate: 0.2,
+          rel: 0.2,
+          waste: 0.7,
+        }),
+      },
+    });
+    const payload = assembleReportPayload({
+      manifest: taskManifest(),
+      summary,
+      tierOf,
+      generatedAt: GEN,
+      hasVerifications: true,
+    });
+    const entry = (payload.taskLayer as Array<Record<string, unknown>>)[0]!;
+    expect(entry.suggestions).toEqual([
+      "Excluding the hard tier drops CPET from $10.00 to $4.44 (−55.6%): the remaining tiers (easy) carry the effective tasks.",
+    ]);
+  });
+
+  test("multi-type run: the headline names the flagship's own task type", () => {
+    const summary = taskSummary({
+      configs: {
+        "agentic_repo_task|kimi/kimi-k3.1-pro": cfgGroup({
+          attempts: 100,
+          spend: 400,
+          eff: 200,
+          q: 0.7,
+          gate: 0.7,
+          rel: 0.7,
+          waste: 0.3,
+        }),
+        "code_generation|kimi/kimi-k3.1-pro": cfgGroup({
+          attempts: 100,
+          spend: 900,
+          eff: 450,
+          q: 0.9,
+          gate: 0.9,
+          rel: 0.9,
+          waste: 0.3,
+        }),
+      },
+      byTaskType: {
+        agentic_repo_task: group(),
+        code_generation: group(),
+      },
+      byDifficultyTier: {},
+    });
+    const payload = assembleReportPayload({
+      manifest: taskManifest(),
+      summary,
+      tierOf,
+      generatedAt: GEN,
+      hasVerifications: true,
+    });
+    const header = payload.header as Record<string, unknown>;
+    // entries are sorted agentic_repo_task → code_generation; the flagship is
+    // the code_generation config, so entries[0] would have named the wrong type.
+    expect((header.headline as Record<string, unknown>).taskType).toBe("code_generation");
+  });
+});

@@ -1,5 +1,14 @@
 import { describe, expect, test, beforeAll, afterAll } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync, copyFileSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  copyFileSync,
+  readFileSync,
+  existsSync,
+} from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 
@@ -181,6 +190,15 @@ describe("assemble-report CLI", () => {
       layer: "task",
       benchmarkId: "agentic_repo_task",
     });
+    // Atomic writes leave no temp litter in the publish tree.
+    expect(readdirSync(path.join(publish, "runs", RUN)).sort()).toEqual([
+      "manifest.json",
+      "report.json",
+      "results.jsonl",
+      "summary.json",
+      "verifications.jsonl",
+    ]);
+    expect(readdirSync(publish).sort()).toEqual(["runs", "runs.json"]);
   });
 
   test("evidence not copied into the publish tree: refuse with a precise message, write nothing", () => {
@@ -209,10 +227,72 @@ describe("assemble-report CLI", () => {
     expect(
       runScript(["--artifact-dir", ART, "--publish-dir", publish, "--run-id", RUN]).exitCode,
     ).toBe(0);
+    const reportPath = path.join(publish, "runs", RUN, "report.json");
+    const firstReport = readFileSync(reportPath, "utf8");
+    const firstInode = statSync(reportPath).ino;
     const second = runScript(["--artifact-dir", ART, "--publish-dir", publish, "--run-id", RUN]);
     expect(second.exitCode).toBe(2);
     const index = JSON.parse(readFileSync(path.join(publish, "runs.json"), "utf8"));
     expect(index.runs).toHaveLength(1);
+    // The refusal happens before any write: report.json is byte-identical and
+    // untouched (not even re-generated with a new generatedAt).
+    expect(readFileSync(reportPath, "utf8")).toBe(firstReport);
+    expect(statSync(reportPath).ino).toBe(firstInode);
+  });
+
+  test("artifact directory whose manifest names another run: refuse, nothing written", () => {
+    // A copied/renamed run directory: the report would land at runs/<alias>/
+    // while the payload and the index name the manifest's run — a 404.
+    const publish = path.join(ROOT, "pub-alias");
+    const alias = "run_alias";
+    const aliasArt = path.join(ART, alias);
+    mkdirSync(aliasArt, { recursive: true });
+    for (const file of ["manifest.json", "summary.json", "results.jsonl", "verifications.jsonl"]) {
+      copyFileSync(path.join(ART_RUN, file), path.join(aliasArt, file));
+    }
+    const aliasPublish = path.join(publish, "runs", alias);
+    mkdirSync(aliasPublish, { recursive: true });
+    for (const file of ["manifest.json", "summary.json", "results.jsonl", "verifications.jsonl"]) {
+      copyFileSync(path.join(aliasArt, file), path.join(aliasPublish, file));
+    }
+    const result = runScript(["--artifact-dir", ART, "--publish-dir", publish, "--run-id", alias]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("manifest.json");
+    expect(existsSync(path.join(aliasPublish, "report.json"))).toBe(false);
+    expect(existsSync(path.join(publish, "runs.json"))).toBe(false);
+  });
+
+  test("a summary format_version the assembler was not built for: refuse, nothing written", () => {
+    const publish = path.join(ROOT, "pub-summary-v2");
+    const variant = "run_summary_v2";
+    const variantArt = path.join(ART, variant);
+    mkdirSync(variantArt, { recursive: true });
+    writeFileSync(
+      path.join(variantArt, "manifest.json"),
+      JSON.stringify({ ...MANIFEST, runId: variant }, null, 2),
+    );
+    writeFileSync(
+      path.join(variantArt, "summary.json"),
+      JSON.stringify({ ...SUMMARY, runId: variant, format_version: 2 }, null, 2),
+    );
+    writeFileSync(path.join(variantArt, "results.jsonl"), '{"instanceId":"i1"}\n');
+    const variantPublish = path.join(publish, "runs", variant);
+    mkdirSync(variantPublish, { recursive: true });
+    for (const file of ["manifest.json", "summary.json", "results.jsonl"]) {
+      copyFileSync(path.join(variantArt, file), path.join(variantPublish, file));
+    }
+    const result = runScript([
+      "--artifact-dir",
+      ART,
+      "--publish-dir",
+      publish,
+      "--run-id",
+      variant,
+    ]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("format_version");
+    expect(existsSync(path.join(variantPublish, "report.json"))).toBe(false);
+    expect(existsSync(path.join(publish, "runs.json"))).toBe(false);
   });
 
   test("missing flags: usage error", () => {

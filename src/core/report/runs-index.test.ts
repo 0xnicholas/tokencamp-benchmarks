@@ -1,5 +1,13 @@
 import { describe, expect, test, afterAll } from "bun:test";
-import { mkdirSync, rmSync, writeFileSync, readFileSync, existsSync } from "node:fs";
+import {
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+  readFileSync,
+  existsSync,
+} from "node:fs";
 import path from "node:path";
 import { appendRunIndex, RunIndexError, type RunIndexEntry } from "./runs-index";
 
@@ -51,6 +59,18 @@ describe("appendRunIndex", () => {
     expect(second.latest).toBe("run_b");
     // the first run's entry must be byte-identical after the append
     expect(JSON.parse(first).runs[0]).toEqual(second.runs[0]);
+  });
+
+  test("rewrites the index by rename, never truncating it in place", () => {
+    reset();
+    appendRunIndex(DIR, entry("run_a"));
+    const indexPath = path.join(DIR, "runs.json");
+    const before = statSync(indexPath).ino;
+    appendRunIndex(DIR, entry("run_b"));
+    // In-place writeFileSync would keep the inode; the rename is what keeps a
+    // crashed append from leaving a malformed index that bricks every later one.
+    expect(statSync(indexPath).ino).not.toBe(before);
+    expect(readdirSync(DIR)).toEqual(["runs.json"]);
   });
 
   test("refuses a duplicate runId — the index never lists a run twice", () => {
