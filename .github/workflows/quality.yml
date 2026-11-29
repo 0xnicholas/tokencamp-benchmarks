@@ -1,0 +1,53 @@
+name: quality
+
+# The gate every dispatch and every PR runs, in one place (ADR-0008 CI
+# amendment): the frozen-dataset check the tickets call for, the repo's own
+# check, the test suite with its Docker-gated suites actually executing, and a
+# lint of the workflow files that drive everything else.
+#
+# Reusable: `ci.yml` calls it on push/PR, `benchmarks.yml` calls it before any
+# run spends money.
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.1.42
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # The dataset freeze gate, named on its own so a stale pin or a
+      # hand-edited instance is visible in the UI rather than buried in `check`.
+      # No network, no Docker: envelope + pins.json sha256/count/license
+      # agreement for every frozen instance file (ADR-0003).
+      - name: Frozen datasets gate
+        run: bun run datasets:validate
+
+      - name: Typecheck, lint, format
+        run: bun run check
+
+      # The integration suites auto-skip without these images (hermetic `bun
+      # test`), so CI pulls them and the Docker paths actually run.
+      - name: Pull the Docker fixtures
+        run: |
+          docker pull python:3.12-slim
+          docker pull alpine/git
+
+      - name: Test
+        run: bun test
+
+      - name: Lint the workflow files
+        run: docker run --rm -v "$PWD:/repo" --workdir /repo rhysd/actionlint:1.7.7

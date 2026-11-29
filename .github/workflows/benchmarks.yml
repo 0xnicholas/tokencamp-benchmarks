@@ -1,0 +1,359 @@
+name: benchmarks
+
+# Runs the benchmark layers and publishes the Benchmarks API (ADR-0008).
+#
+#   dispatch mode:  dry-run → fixture artifacts, scratch branch, no spend, no Pages deploy
+#                   publish → real runs against the tokencamp API, appended to the
+#                             publish branch, deployed to GitHub Pages
+#
+# Manual dispatch only: a run costs money and published artifacts are
+# append-only, so nothing spends or publishes without a human asking for it.
+# Append-only tree: the publish branch is cloned, appended to, committed and
+# pushed; existing runs are never rewritten (scripts/publish-runs.ts refuses).
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry-run: fixture artifacts, scratch branch, no spend. publish: real runs and a live deploy."
+        type: choice
+        options: [dry-run, publish]
+        default: dry-run
+      benchmark:
+        description: "Only this benchmark id (empty = every entry in ci/plan.json)"
+        type: string
+        default: ""
+      model:
+        description: "Only this model id (empty = the plan's model set)"
+        type: string
+        default: ""
+      limit:
+        description: "Override every run's instance limit (smoke dispatch; empty = the plan's value)"
+        type: string
+        default: ""
+      max_spend_usd:
+        description: "Override every run's spend cap in USD (empty = the plan's value)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# One publish at a time, queued never cancelled: the runs index is append-only,
+# so two publishers racing on the branch would conflict.
+concurrency:
+  group: benchmarks-publish
+  cancel-in-progress: false
+
+jobs:
+  quality:
+    name: quality gate
+    uses: ./.github/workflows/quality.yml
+
+  plan:
+    name: expand the run plan
+    needs: quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      matrix: ${{ steps.expand.outputs.matrix }}
+      count: ${{ steps.expand.outputs.count }}
+      stamp: ${{ steps.stamp.outputs.stamp }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.1.42
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Stamp the dispatch
+        id: stamp
+        run: echo "stamp=$(date -u +%Y%m%d)-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
+
+      # The plan is validated against the real registry and the pinned model
+      # matrix here, so a typo in ci/plan.json fails the dispatch before a
+      # runner spends anything.
+      - name: Expand ci/plan.json into the job matrix
+        id: expand
+        env:
+          DISPATCH_BENCHMARK: ${{ inputs.benchmark }}
+          DISPATCH_MODEL: ${{ inputs.model }}
+          DISPATCH_LIMIT: ${{ inputs.limit }}
+          DISPATCH_MAX_SPEND_USD: ${{ inputs.max_spend_usd }}
+          STAMP: ${{ steps.stamp.outputs.stamp }}
+        run: |
+          set -euo pipefail
+          args=(--stamp "$STAMP")
+          if [ -n "$DISPATCH_BENCHMARK" ]; then args+=(--benchmark "$DISPATCH_BENCHMARK"); fi
+          if [ -n "$DISPATCH_MODEL" ]; then args+=(--model "$DISPATCH_MODEL"); fi
+          if [ -n "$DISPATCH_LIMIT" ]; then args+=(--limit "$DISPATCH_LIMIT"); fi
+          if [ -n "$DISPATCH_MAX_SPEND_USD" ]; then args+=(--max-spend-usd "$DISPATCH_MAX_SPEND_USD"); fi
+          bun scripts/ci-plan.ts "${args[@]}" 2> "$RUNNER_TEMP/plan.txt" | tee "$RUNNER_TEMP/plan.out" >> "$GITHUB_OUTPUT"
+
+      - name: Plan summary
+        env:
+          COUNT: ${{ steps.expand.outputs.count }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          {
+            echo "### Run plan (${MODE}, ${COUNT} run(s))"
+            echo ''
+            echo '```'
+            cat "$RUNNER_TEMP/plan.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  run:
+    name: run ${{ matrix.label }}
+    needs: plan
+    if: inputs.mode == 'publish'
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    # ADR-0007: Docker-capable runners, with the registry mirror configurable
+    # through SWEBENCH_IMAGE_PREFIX. Point BENCH_RUNNER at a larger or
+    # self-hosted runner for the agentic layer (its preflight checks the disk).
+    runs-on: ${{ vars.BENCH_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 360
+    env:
+      TOKENCAMP_API_KEY: ${{ secrets.TOKENCAMP_API_KEY }}
+      TOKENCAMP_BASE_URL: ${{ vars.TOKENCAMP_BASE_URL }}
+      TOKENCAMP_VERSION: ${{ vars.TOKENCAMP_VERSION }}
+      SWEBENCH_IMAGE_PREFIX: ${{ vars.SWEBENCH_IMAGE_PREFIX }}
+      BENCH_MIN_DISK_GB: ${{ vars.BENCH_MIN_DISK_GB }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.1.42
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # Fail before the first cent: the resolver validates the same variables
+      # at construction, but a missing secret should be one annotated line.
+      - name: Environment preflight
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${TOKENCAMP_API_KEY:-}" ]; then
+            echo "::error::TOKENCAMP_API_KEY is not set — add it as a repository secret (the benchmarks-runs workspace key)"
+            missing=1
+          fi
+          if [ -z "${TOKENCAMP_BASE_URL:-}" ]; then
+            echo "::error::TOKENCAMP_BASE_URL is not set — add it as a repository variable (the tokencamp API base URL)"
+            missing=1
+          fi
+          exit "$missing"
+
+      # GPQA is fetched, not vendored (its upstream card is gated, #28). The
+      # fetch re-derives the model-layer pins; anything changing in pins.json
+      # beyond its wall-clock stamp means upstream data moved, which is a
+      # deliberate re-freeze, not a CI side effect.
+      - name: Fetch the model-layer datasets
+        if: matrix.fetchModelDatasets == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          bun run datasets:fetch -- --model-only
+          changed="$(git diff -U0 -- datasets/pins.json | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' | grep -v 'generated_at' || true)"
+          if [ -n "$changed" ]; then
+            echo "::error::datasets/pins.json changed beyond generated_at — upstream data moved; re-freeze deliberately (bun run datasets:fetch)"
+            printf '%s\n' "$changed"
+            exit 1
+          fi
+          bun run datasets:validate
+
+      - name: Docker preflight
+        if: matrix.requiresDocker == 'true'
+        env:
+          RUN_LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          docker info > /dev/null
+          min_disk="${BENCH_MIN_DISK_GB:-100}"
+          free_gb="$(df -Pk . | awk 'NR==2 {print int($4/1024/1024)}')"
+          echo "free disk: ${free_gb}G, sandbox images need ${min_disk}G"
+          if [ "$free_gb" -lt "$min_disk" ]; then
+            echo "::error::This runner cannot hold the sandbox images for ${RUN_LABEL} (${free_gb}G free < ${min_disk}G). Point the BENCH_RUNNER repository variable at a larger or self-hosted runner, or set BENCH_MIN_DISK_GB if the images live in a local cache."
+            exit 1
+          fi
+
+      - name: Run benchmark
+        run: bun run bench -- ${{ matrix.args }}
+
+      # Always: a failed run's partial artifacts are the debugging evidence for
+      # why it failed. The publisher refuses an unfinished run loudly rather
+      # than publishing half a report.
+      - name: Upload run artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.runId }}
+          path: artifacts/
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 14
+
+  publish:
+    name: publish the API tree
+    needs: [plan, run]
+    # Publishes whatever finished, even when a sibling run failed: each run is
+    # published independently and append-only, so one broken configuration does
+    # not throw away the ones that completed. The job still goes red.
+    if: |
+      always() && !cancelled()
+      && needs.plan.result == 'success'
+      && (needs.run.result == 'success' || needs.run.result == 'failure' || needs.run.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.1.42
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Resolve the dispatch mode
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = "publish" ]; then
+            echo "PUBLISH_BRANCH=benchmarks-api" >> "$GITHUB_ENV"
+          else
+            echo "PUBLISH_BRANCH=benchmarks-api-dryrun" >> "$GITHUB_ENV"
+          fi
+
+      - name: Download run artifacts
+        if: inputs.mode == 'publish'
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate dry-run fixtures
+        if: inputs.mode == 'dry-run'
+        run: bun scripts/ci-fixture.ts --out artifacts --stamp "${{ needs.plan.outputs.stamp }}"
+
+      # Publishing means pushing the tree branch. A repo whose workflow token is
+      # read-only fails that push at the last step of a long job; ask the API up
+      # front and say exactly which setting to change.
+      - name: Verify publish access
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          can_push="$(curl -fsS \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}" \
+            | jq -r '.permissions.push // false')"
+          if [ "$can_push" != "true" ]; then
+            echo "::error::GITHUB_TOKEN cannot push ${PUBLISH_BRANCH} — set Settings → Actions → General → Workflow permissions to 'Read and write permissions' (docs/ci.md)."
+            exit 1
+          fi
+
+      # Clone the publish branch (append-only tree), or create it on the first
+      # publish. The token URL lives only in this container's git config; the
+      # tree uploaded below names the files explicitly, so .git never travels.
+      - name: Restore the publish tree
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$remote" "$PUBLISH_BRANCH" > /dev/null 2>&1; then
+            git clone --quiet --depth 1 --branch "$PUBLISH_BRANCH" "$remote" pages
+          else
+            echo "publish branch ${PUBLISH_BRANCH} does not exist yet — creating it"
+            git init --quiet pages
+            git -C pages symbolic-ref HEAD "refs/heads/${PUBLISH_BRANCH}"
+            git -C pages remote add origin "$remote"
+          fi
+
+      # CI ordering, enforced by the script: copy evidence → assemble report →
+      # append runs.json. A run already in the index is skipped, never rewritten.
+      # A refusal does not throw away the runs that did publish: they are
+      # committed below (durable on the branch), and the job still goes red.
+      - name: Publish runs into the API tree
+        id: publish
+        continue-on-error: true
+        run: bun scripts/publish-runs.ts --artifact-dir artifacts --publish-dir pages
+
+      - name: Commit and push the publish tree
+        env:
+          STAMP: ${{ needs.plan.outputs.stamp }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -euo pipefail
+          git -C pages config user.name "github-actions[bot]"
+          git -C pages config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C pages add -A
+          if git -C pages diff --cached --quiet; then
+            echo "publish tree unchanged — nothing to push"
+            exit 0
+          fi
+          git -C pages commit --quiet -m "publish ${MODE} ${STAMP}"
+          git -C pages push origin "HEAD:${PUBLISH_BRANCH}"
+
+      # The API surface only: runs.json + per-run files. `.git` (and its token
+      # URL) and `.nojekyll` never travel in the artifact.
+      - name: Fail when any run could not publish
+        if: steps.publish.outcome == 'failure'
+        run: |
+          echo "::error::At least one run could not publish — see the refusal lines above. The runs that did publish are on ${PUBLISH_BRANCH}; the Pages deploy was skipped."
+          exit 1
+
+      - name: Upload the API tree
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmarks-api-tree
+          path: |
+            pages/runs.json
+            pages/runs/**
+          if-no-files-found: warn
+          overwrite: true
+          retention-days: 14
+
+  deploy:
+    name: deploy the Benchmarks API
+    needs: publish
+    if: inputs.mode == 'publish' && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+      contents: read
+      actions: read
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: benchmarks-api-tree
+          path: site
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

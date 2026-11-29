@@ -15,7 +15,10 @@
     "datasets:fetch": "bun scripts/fetch-datasets.ts",
     "datasets:pin-digests": "bun scripts/fetch-datasets.ts --pin-digests",
     "datasets:validate": "bun scripts/validate-datasets.ts",
-    "report:assemble": "bun scripts/assemble-report.ts"
+    "report:assemble": "bun scripts/assemble-report.ts",
+    "publish:runs": "bun scripts/publish-runs.ts",
+    "ci:plan": "bun scripts/ci-plan.ts",
+    "ci:fixture": "bun scripts/ci-fixture.ts"
   },
   "devDependencies": {
     "@types/bun": "latest",

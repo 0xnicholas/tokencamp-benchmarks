@@ -1,4 +1,5 @@
 import { isModelInMatrix } from "./core/matrix";
+import { assertRunId } from "./core/run-id";
 import { TokencampResolver } from "./core/adapters/tokencamp";
 import { AttemptLedger } from "./core/attempts";
 import { RunBudget } from "./core/budget";
@@ -26,6 +27,9 @@ Options:
   --concurrency <n>      Global concurrency cap (default 8)
   --artifact-dir <path>  Run artifact directory: <path>/<runId>/ holds manifest.json,
                          results.jsonl, and summary.json (ADR-0002)
+  --run-id <id>          The run's identity: its artifact directory, manifest field and
+                         published URL segment. Defaults to a random UUID; CI pins a
+                         readable id (ADR-0008). Refused together with --resume-id.
   --resume-id <id>       Reopen run <id> in --artifact-dir: refuses on configHash mismatch,
                          skips completed instances, appends new rows (ADR-0002/0006)
   --max-spend-usd <usd>  Refuse new attempts once settled spend reaches this budget (ADR-0006)
@@ -45,6 +49,7 @@ const VALUE_FLAGS = new Set([
   "--epochs",
   "--concurrency",
   "--artifact-dir",
+  "--run-id",
   "--resume-id",
   "--max-spend-usd",
   "--turn-cap",
@@ -75,6 +80,7 @@ interface CliArgs {
   epochs?: number;
   concurrency?: number;
   artifactDir?: string;
+  runId?: string;
   resumeId?: string;
   maxSpendUsd?: number;
   turnCap?: number;
@@ -180,12 +186,29 @@ function parseArgs(argv: readonly string[]): ParseOutcome {
         case "--artifact-dir":
           args.artifactDir = rawValue;
           break;
+        case "--run-id":
+          args.runId = rawValue;
+          break;
         case "--resume-id":
           args.resumeId = rawValue;
           break;
       }
     }
     index += 2;
+  }
+  // One run, one identity: --resume-id already names the run it reopens.
+  if (args.runId !== undefined) {
+    if (args.resumeId !== undefined) {
+      return {
+        ok: false,
+        error: "--run-id and --resume-id both name the run identity — pass one of them",
+      };
+    }
+    try {
+      assertRunId(args.runId, "--run-id");
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   }
   return { ok: true, args };
 }
@@ -270,7 +293,7 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
     return 2;
   }
 
-  const runId = args.resumeId ?? crypto.randomUUID();
+  const runId = args.runId ?? args.resumeId ?? crypto.randomUUID();
 
   // Cost discipline (ADR-0006): the price table loads and validates at startup —
   // an unknown model refuses to run, because a score without cost violates the

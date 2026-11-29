@@ -1,0 +1,39 @@
+{
+  "format_version": 1,
+  "note": "The v1 run wave, one job per (entry, model) — see docs/adr/0008-benchmarks-api-publishing.md (CI amendment). Review before dispatching a publish: maxSpendUsd is a safety valve, not an estimate, and a run that hits it publishes partial coverage. Use the dry-run dispatch mode to exercise the pipeline without spending anything.",
+  "runs": [
+    {
+      "id": "gpqa",
+      "note": "Model layer. 198 instances x 10 epochs single-shot (~1.6-2 USD per Premium model). qwen/qwen3-coder-next is excluded: it is listed in the catalog but unroutable (display_only, #15), so it would only produce transport failures.",
+      "benchmark": "gpqa_diamond",
+      "models": "matrix",
+      "excludeModels": ["qwen/qwen3-coder-next"],
+      "epochs": 10,
+      "concurrency": 8,
+      "maxSpendUsd": 5,
+      "fetchModelDatasets": true
+    },
+    {
+      "id": "mmlu-pro",
+      "note": "Model layer. 12,032 instances x 1 epoch, 5-shot CoT (~40-60 USD per Premium model). The spend cap is a safety valve with headroom over that estimate; a run that hits it publishes partial coverage, so raise it rather than accept a truncated run.",
+      "benchmark": "mmlu_pro",
+      "models": "matrix",
+      "excludeModels": ["qwen/qwen3-coder-next"],
+      "epochs": 1,
+      "concurrency": 8,
+      "maxSpendUsd": 150,
+      "fetchModelDatasets": true
+    },
+    {
+      "id": "agentic",
+      "note": "Task layer, full loop over the 50-instance first-report subset. Needs Docker and SWE-bench eval images (~1-2 GB per instance): the job's preflight refuses a runner with less free disk than BENCH_MIN_DISK_GB (default 100). concurrency 4 keeps four 4-CPU sandboxes from oversubscribing a runner (ADR-0007 wrap-up: contention inflates Tool Cost).",
+      "benchmark": "agentic_repo_task",
+      "models": "matrix",
+      "excludeModels": ["qwen/qwen3-coder-next"],
+      "epochs": 3,
+      "concurrency": 4,
+      "maxSpendUsd": 100,
+      "requiresDocker": true
+    }
+  ]
+}
