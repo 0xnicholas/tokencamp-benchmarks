@@ -68,3 +68,114 @@ Findings that are decisions, not defects:
 - **`generatedAt` is wall-clock**, so `report.json` is not byte-reproducible across assemblies. The payload shape (not its bytes) is pinned by the schema test; the duplicate-publish refusal is what keeps a published report from being regenerated.
 - **Header `effectiveTasks` is run-wide.** The prototype's KPI card shows the flagship configuration's effective tasks against the run's best; the payload keeps the honest run-wide number and carries per-config `effectiveTasks` in the task layer, so www can render the ratio without a schema change.
 - **Config ordering inherits `summary.configs` insertion order** (row append order, concurrency-dependent). Harmless at one configuration per run; array order is not part of the contract.
+
+## Amendment (2026-11-29, CI pipeline build #22)
+
+The pipeline that runs the benchmark layers and publishes this API landed as
+`.github/workflows/` (`quality.yml`, `ci.yml`, `benchmarks.yml`), `ci/plan.json`, and
+four CLI seams: `scripts/ci-plan.ts` (expand the plan), `scripts/ci-fixture.ts` (dry-run
+artifacts), `scripts/publish-runs.ts` (evidence copy → assemble), and the CLI's new
+`--run-id`. Operational guide: `docs/ci.md`.
+
+- **The publish tree is a branch** (`benchmarks-api`), not a `pages/` directory on
+  `main` and not a rebuild-from-the-live-site. Each publish clones the branch, appends
+  the run directories and `runs.json`, commits and pushes, then deploys that tree to
+  Pages (`actions/deploy-pages`, Pages source = GitHub Actions). Append-only is then a
+  property of git history, `main` stays free of generated artifacts, published evidence
+  is auditable, and the custom-subdomain swap changes only the Pages configuration.
+  The job clones or creates the branch itself; nothing is created by hand.
+- **Dry-run is a dispatch mode, not a separate pipeline.** `mode: dry-run` (the
+  default) generates fixture runs (`src/core/ci/fixture.ts`, typed against
+  `RunSummary`/`ArtifactAttemptRow`) and publishes them to the scratch
+  `benchmarks-api-dryrun` branch. It spends nothing, touches no public artifact, and
+  exercises the same copy → assemble → index → commit path a real publish does.
+  Fixtures are validated by the real assembler, and `scripts/publish-runs.test.ts` keeps
+  that true — the public API never carries invented numbers.
+- **`publish-runs` owns the CI ordering** ADR-0008 requires (copy evidence → then
+  assemble), as one command for every run a dispatch produced: already-indexed runs are
+  skipped (a retried publish job rewrites nothing), published evidence whose bytes
+  differ from the artifact source refuses loudly, and each remaining run is copied then
+  handed to the assembler, which stays the write authority. The assembler keeps its
+  "verify, never copy" contract.
+- **The run plan is a reviewed file** (`ci/plan.json`), not workflow YAML: entry =
+  benchmark, model set (`"matrix"` minus exclusions), epochs, concurrency, spend cap,
+  and the runner requirements (`requiresDocker`, `fetchModelDatasets`). `ci-plan.ts`
+  validates it against the registry and the pinned matrix and expands it into the job
+  matrix, so a typo fails the dispatch before a runner spends. `ci-plan.ts` reads
+  registration lazily: expanding the plan does not load any dataset.
+- **Run ids are readable and deterministic in CI** — `<yyyymmdd>-<github run id>-
+  <benchmark>-<model>` via the new `--run-id` — because the run id is the published URL
+  segment (`runs/<runId>/report.json`). `src/core/run-id.ts` constrains the shape to
+  `[A-Za-z0-9][A-Za-z0-9._-]*`, so a run id can never leave its directory. Local runs
+  keep the random UUID, and `--run-id` + `--resume-id` together are a usage error.
+- **Same-day re-dispatches append rather than overwrite.** The run id carries the
+  GitHub run id, so dispatching the same plan twice publishes two runs. The index's
+  `latest` (append order) chooses between them; consumers select by `benchmarkId`/
+  `layer` and take the latest. This is honest — two executions are two runs — and it is
+  the reason a run id never contains anything but its own identity.
+- **Runners**: `BENCH_RUNNER` repo variable (default `ubuntu-latest`), Docker required
+  by entries that declare it, and `SWEBENCH_IMAGE_PREFIX` as ADR-0007's registry mirror.
+  A Docker entry runs a preflight against `BENCH_MIN_DISK_GB` (default 100) because the
+  50-instance SWE-bench subset pulls ~1–2 GB images per instance and cannot fit a hosted
+  runner's ~14 GB; the refusal names the variable to change. `agentic` runs at
+  concurrency 4, not 8, so four 4-CPU sandboxes do not oversubscribe a runner (the
+  ADR-0007 wrap-up's Tool Cost contention note).
+- **The quality gate is shared** (`quality.yml`, reusable): `datasets:validate` first
+  (named in the UI), then `bun run check`, then the Docker fixtures pulled so the
+  sandbox suites execute instead of skipping, then `bun test`, then actionlint over the
+  workflow files. `ci.yml` calls it on push/PR; `benchmarks.yml` calls it as the first
+  job of every dispatch, which is what puts the frozen-dataset gate (#14) between a
+  stale pin and a published report.
+- **GPQA (#28) is fetched in the job**, since it is fetched-not-vendored and absent from
+  a fresh runner: `datasets:fetch --model-only`, then `datasets:validate`, then a
+  refusal if `datasets/pins.json` changed beyond its `generated_at` stamp — upstream
+  data moving is a deliberate re-freeze, never a CI side effect.
+- **Publish semantics on failure**: runs publish independently, so one aborted cell does
+  not withhold the runs that finished, but the publish job still goes red and the Pages
+  deploy is skipped. The branch can therefore be ahead of the live site until the next
+  successful dispatch — deliberate: the branch is the durable record, the site is a
+  projection of it. A publish job also refuses up front when the workflow token cannot
+  push, naming the repository setting.
+- **Dispatch is manual only** (`workflow_dispatch`, `mode` defaults to `dry-run`), and
+  the workflow serialises publishes under one concurrency group
+  (`cancel-in-progress: false`): the index is append-only, so two publishers racing on
+  the branch would conflict.
+- **Recorded, not fixed**: `pins.json`'s `generated_at` is wall-clock, so the fetch
+  comparison ignores that one line; `agentic_repo_task_single_shot` is calibration-only
+  (#19/#26) and stays out of the plan; the plan's `maxSpendUsd` values are safety valves
+  to review before the first real dispatch, and a capped run publishes partial coverage
+  (raise the cap rather than accept a truncated run); the first real published run is a
+  follow-up ticket, because it needs the owner's one-time repo setup (Pages, workflow
+  permissions, secrets) and the task-layer benchmarks still being built (#23–#25).
+
+## Amendment (2026-11-29, CI pipeline proof #22)
+
+What the build actually proved before the ticket resolved, and what it deliberately
+leaves unproven:
+
+- **The publish path is proven with fixtures, end to end against a real git remote.**
+  Three simulated dispatches mirroring the publish job's shell: the first created the
+  orphan publish branch and wrote two runs, the second appended two more (`latest`
+  advanced, all four reports present), and a replay of the second changed nothing and
+  pushed nothing. The evidence copy → assemble → index → commit chain is therefore
+  exercised, not assumed.
+- **The publish rules are pinned by tests**, not by the workflow's shell:
+  `scripts/publish-runs.test.ts` covers both layers, byte-identical evidence,
+  idempotent replay (report bytes *and* inode unchanged), a tampered artifact source
+  after publishing, an unfinished sibling run that refuses while the finished run
+  publishes, a corrupted published copy, and a run id that tries to escape the tree.
+  Fixture runs are written by `src/core/ci/fixture.ts` — compiler-checked against
+  `RunSummary`/`ArtifactAttemptRow`, with aggregates that agree with their own rows —
+  and validated by the real assembler, so a dry run exercises the same path a publish
+  does.
+- **The workflow files are linted** (actionlint, pinned image) as part of the quality
+  gate, so the YAML that spends money is checked on every push instead of trusted by
+  review.
+- **A read-only workflow token fails at the top of the publish job**, naming
+  "Read and write permissions" — this repository's default is `read`, and the
+  alternative is failing at the final push of a long run.
+- **Not proven here, by design**: Pages enablement, the repository's workflow
+  permissions, the API secrets, and a real published run. They need the owner's
+  one-time setup and a paid dispatch, and the task-layer benchmarks (#23–#25) have not
+  landed — so the first real run, and the `ci/plan.json` entries for the remaining task
+  benchmarks, are a follow-up ticket (`docs/ci.md` is the runbook).

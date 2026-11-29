@@ -82,12 +82,20 @@ The published output of a benchmark run: task cost ranking, efficiency diagnosis
 The public, read-only machine interface to benchmark results — the runs index plus each run's Report Payload and Run Artifact files — that the Task Economics Report renders from.
 _Avoid_: feed (in tokencamp-www's glossary, feed is reserved for tokencamp-pro endpoints)
 
+**Publish Tree**:
+The append-only directory tree that the Benchmarks API is served from: `runs.json` plus one directory per published run. Stored on its own branch (`benchmarks-api`), so published evidence is auditable git history and the code branch stays free of generated artifacts.
+_Avoid_: gh-pages, build output
+
 **Report Payload**:
 The versioned, machine-readable output of a Benchmark Run's report assembler: header KPI facts and per-layer leaderboard data. The single contract published-report consumers depend on.
 _Avoid_: summary, aggregate dump
 
 **Benchmark Run**:
 One dated, reproducible execution of a benchmark layer against a pinned set of configurations, producing artifacts that every published score links back to.
+
+**Run Plan**:
+The reviewed list of benchmark runs a CI dispatch performs — benchmark, model set, epochs, concurrency, spend cap, runner requirements (`ci/plan.json`). Expanded into one job per configuration; the harness CLI runs one configuration per process.
+_Avoid_: matrix (that is the expanded form), pipeline config
 
 **Attempt** (尝试):
 One outcome-producing evaluation of a Task Instance by a Task Configuration: a single model call for single-shot types, a full Agent Loop for the agentic repo task. Every attempt's spend counts toward CPET.
