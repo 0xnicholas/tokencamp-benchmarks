@@ -36,21 +36,110 @@ const instance = (): CodegenInstance => ({
 });
 
 describe("buildDriverScript", () => {
-  test("embeds setup, submission, and test as base64 without escaping hazards", () => {
+  test("embeds submission, setup, and test as base64 — the submission first — without escaping hazards", () => {
     const setup = 'import math\nx = "tricky \\" quotes"';
     const submission = "def f(n):\n    return n * 2";
     const test = "assert f(2) == 4";
     const script = buildDriverScript(setup, submission, test);
     const b64 = [...script.matchAll(/b64decode\("([^"]+)"\)/g)].map((match) => match[1]!);
     expect(b64).toHaveLength(3);
-    expect(Buffer.from(b64[0]!, "base64").toString("utf8")).toBe(setup);
-    expect(Buffer.from(b64[1]!, "base64").toString("utf8")).toBe(submission);
+    // The submission loads before the setup runs: the setup is fixture code
+    // for the hidden tests and may name what the submission defines.
+    expect(Buffer.from(b64[0]!, "base64").toString("utf8")).toBe(submission);
+    expect(Buffer.from(b64[1]!, "base64").toString("utf8")).toBe(setup);
     expect(Buffer.from(b64[2]!, "base64").toString("utf8")).toBe(test);
     // verdict JSON + distinct AssertionError handling pinned by structure
     expect(script).toContain('"outcome": "passed"');
     expect(script).toContain('"outcome": "failed"');
     expect(script).toContain('"outcome": "error"');
     expect(script).toContain("except AssertionError");
+  });
+});
+
+// The driver is pure Python, so its execution order is proven without Docker
+// by running it under a local python3 — auto-skipped when none is present so
+// `bun test` stays hermetic. Only test-authored code executes here.
+const pythonBin = Bun.which("python3");
+
+interface RawVerdict {
+  readonly outcome: string;
+  readonly message?: string;
+  readonly phase?: string;
+}
+
+function runDriverLocally(script: string): RawVerdict {
+  const result = Bun.spawnSync([pythonBin!, "-"], { stdin: Buffer.from(script, "utf8") });
+  const lines = result.stdout
+    .toString()
+    .split("\n")
+    .filter((line) => line.trim() !== "");
+  return JSON.parse(lines[lines.length - 1]!) as RawVerdict;
+}
+
+describe("buildDriverScript (execution order, local python3)", () => {
+  test.skipIf(pythonBin === null)(
+    "the setup runs after the submission: fixture code naming what the submission defines passes (mbpp-test-367's shape)",
+    () => {
+      const submission = [
+        "class Node:",
+        "    def __init__(self, data):",
+        "        self.data = data",
+        "        self.left = None",
+        "        self.right = None",
+        "def is_tree_balanced(root):",
+        "    def height(node):",
+        "        return 0 if node is None else 1 + max(height(node.left), height(node.right))",
+        "    return root is None or (",
+        "        abs(height(root.left) - height(root.right)) <= 1",
+        "        and is_tree_balanced(root.left)",
+        "        and is_tree_balanced(root.right)",
+        "    )",
+      ].join("\n");
+      // The frozen instance's setup, verbatim in shape: trees built from Node.
+      const setup =
+        "root = Node(1) \r\nroot.left = Node(2) \r\nroot.right = Node(3) \r\n" +
+        "root.left.left = Node(4) \r\nroot.left.right = Node(5) \r\n" +
+        "root.left.left.left = Node(8)\r\n";
+      expect(
+        runDriverLocally(
+          buildDriverScript(setup, submission, "assert is_tree_balanced(root) == False"),
+        ),
+      ).toEqual({ outcome: "passed" });
+      expect(
+        runDriverLocally(
+          buildDriverScript(setup, submission, "assert is_tree_balanced(root) == True"),
+        ),
+      ).toMatchObject({ outcome: "failed" });
+    },
+  );
+
+  test.skipIf(pythonBin === null)(
+    "a setup that errors on its own reports the setup phase, after the submission loaded",
+    () => {
+      const verdict = runDriverLocally(
+        buildDriverScript(
+          "import no_such_module_for_tokencamp_tests",
+          "def f(n):\n    return n",
+          "assert f(1) == 1",
+        ),
+      );
+      expect(verdict.outcome).toBe("error");
+      expect(verdict.phase).toBe("setup");
+      expect(verdict.message).toContain("no_such_module_for_tokencamp_tests");
+    },
+  );
+
+  test.skipIf(pythonBin === null)("a submission that fails to load never reaches the setup", () => {
+    const verdict = runDriverLocally(
+      buildDriverScript(
+        "raise RuntimeError('setup must not run')",
+        "raise RuntimeError('load failed')",
+        "assert True",
+      ),
+    );
+    expect(verdict.outcome).toBe("error");
+    expect(verdict.phase).toBe("load");
+    expect(verdict.message).toContain("load failed");
   });
 });
 

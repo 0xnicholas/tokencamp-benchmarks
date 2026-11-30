@@ -162,6 +162,7 @@ beforeAll(async () => {
   await mkdir(path.join(datasetRoot, "code_generation/mbpp-test"), { recursive: true });
   await mkdir(path.join(datasetRoot, "code_generation/mbpp-single"), { recursive: true });
   await mkdir(path.join(datasetRoot, "code_generation/broken"), { recursive: true });
+  await mkdir(path.join(datasetRoot, "code_generation/two-images"), { recursive: true });
   const instances = [
     fixtureInstance("mbpp-test-11", null),
     fixtureInstance("mbpp-test-12", "easy"),
@@ -179,6 +180,21 @@ beforeAll(async () => {
   await writeFile(
     path.join(datasetRoot, "code_generation/broken/instances.jsonl"),
     `${JSON.stringify({ id: "x", task_type: "corpus_qa", initial_state: {} })}\n`,
+  );
+  // Two instances whose verifier pointers name different images: preflight
+  // prepares each distinct image once.
+  const withImage = (id: string, image: string): CodegenInstance => ({
+    ...fixtureInstance(id, null),
+    verifier: {
+      name: "mbpp_unit_tests",
+      params: { image, network: false, per_test_timeout_s: 10, total_timeout_s: 30 },
+    },
+  });
+  await writeFile(
+    path.join(datasetRoot, "code_generation/two-images/instances.jsonl"),
+    `${[withImage("mbpp-test-11", "image-a"), withImage("mbpp-test-12", "image-b")]
+      .map((instance) => JSON.stringify(instance))
+      .join("\n")}\n`,
   );
 });
 
@@ -396,6 +412,49 @@ describe("code_generation_mbpp — the verification seam", () => {
     expect(verdict!.gate).toBe(false);
     expect(verdict!.score).toBe(0);
     expect(runner.runs).toHaveLength(0);
+  });
+});
+
+describe("code_generation_mbpp — preflight: the verifier's preconditions before any spend", () => {
+  test("makes every image the split's verifier pointers name local, once each", async () => {
+    const runner = fakeRunner([]);
+    const benchmark = createCodegenBenchmark({
+      datasetRoot,
+      datasetPath: "code_generation/two-images/instances.jsonl",
+      codeTestRunner: runner,
+    });
+    await benchmark.preflight!();
+    expect(runner.prepared).toEqual(["image-a", "image-b"]);
+    expect(runner.runs).toHaveLength(0);
+  });
+
+  test("a runner with nothing to prepare preflights cleanly", async () => {
+    const benchmark = createCodegenBenchmark({
+      datasetRoot,
+      codeTestRunner: { runTest: () => Promise.resolve({ outcome: "passed", message: null }) },
+    });
+    await expect(benchmark.preflight!()).resolves.toBeUndefined();
+  });
+
+  test("an unusable verifier image refuses through preflight — before any attempt exists", async () => {
+    const runner: CodeTestRunner = {
+      prepare: () =>
+        Promise.reject(new Error("docker pull pinned-image failed (exit 1): manifest unknown")),
+      runTest: () => {
+        throw new Error("no test may run when the image is unusable");
+      },
+    };
+    const benchmark = createCodegenBenchmark({ datasetRoot, codeTestRunner: runner });
+    await expect(benchmark.preflight!()).rejects.toThrow("manifest unknown");
+  });
+
+  test("a wrong-type dataset refuses through preflight too — the same frozen file, before spend", async () => {
+    const benchmark = createCodegenBenchmark({
+      datasetRoot,
+      datasetPath: "code_generation/broken/instances.jsonl",
+      codeTestRunner: fakeRunner([]),
+    });
+    await expect(benchmark.preflight!()).rejects.toThrow("code_generation");
   });
 });
 

@@ -16,7 +16,7 @@ export interface CodeTestResult {
 
 /** One execution request composed by the MBPP orchestrator. */
 export interface CodeTestRun {
-  /** The full driver script (setup + submission + one test), fed on stdin. */
+  /** The full driver script (submission, then the tests' setup, then one test), fed on stdin. */
   readonly script: string;
   /** Verifier param `image` (pinned: python:3.12-slim, ADR-0005). */
   readonly image: string;

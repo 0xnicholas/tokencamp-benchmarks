@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 
 /* The CLI is a process, so its argument contract is tested as a process: every
@@ -59,4 +61,44 @@ describe("bench CLI: run identity", () => {
     expect(result.stderr).toContain("unknown benchmark");
     expect(result.stderr).not.toContain("not a legal run id");
   });
+});
+
+describe("bench CLI: verifier preflight", () => {
+  test("a benchmark whose verifier cannot run refuses before anything is spent or written", async () => {
+    const artifactDir = await mkdtemp(path.join(tmpdir(), "cli-preflight-"));
+    try {
+      // bun by absolute path under a PATH that holds no docker: the codegen
+      // benchmark's preflight (docker image inspect of the pinned verifier
+      // image) cannot even spawn — the shape of a machine without Docker.
+      // No API key is needed on this path: the refusal comes before the
+      // resolver is ever constructed.
+      const result = Bun.spawnSync(
+        [
+          process.execPath,
+          CLI,
+          "--benchmark",
+          "code_generation_mbpp",
+          "--model",
+          "deepseek/deepseek-v4-pro",
+          "--artifact-dir",
+          artifactDir,
+        ],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+          env: { ...process.env, PATH: path.join(artifactDir, "no-bin") },
+        },
+      );
+      expect(result.exitCode).toBe(2);
+      const stderr = result.stderr.toString();
+      expect(stderr).toContain('Executable not found in $PATH: "docker"');
+      expect(stderr).toContain("nothing ran");
+      expect(stderr).toContain("verifier preconditions");
+      // Nothing written: no run directory for a run that never was, so no
+      // unfinished run refuses a later publish and no row is stranded.
+      expect(await readdir(artifactDir)).toEqual([]);
+    } finally {
+      await rm(artifactDir, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

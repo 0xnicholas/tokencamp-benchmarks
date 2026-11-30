@@ -11,7 +11,9 @@
  * every task benchmark uses; the attempt row and the verification block are
  * written by the resolver/artifact path exactly as the model layer does
  * (ADR-0002). The verifier's Docker sandbox is injectable so tests run with no
- * network and no Docker.
+ * network and no Docker, and `preflight` makes the pinned image local before
+ * the CLI spends anything: a verifier that cannot run must refuse before the
+ * first attempt, not after it.
  */
 
 import path from "node:path";
@@ -171,6 +173,21 @@ export function createCodegenBenchmark(options: CodegenBenchmarkOptions = {}): B
       outcome: InstanceOutcome,
     ): Promise<AttemptVerification | null> => {
       return runVerifier(instance as CodegenInstance, outcome.content, { codeTestRunner });
+    },
+    // Before any spend (the CLI runs this before the artifact store exists):
+    // every image the frozen split's verifier pointers name — one, pinned by
+    // dataset validation — is made local. Left to the first verification, a
+    // machine without Docker or an unpullable image refuses after the first
+    // attempts' spend, and resume skips any unit that has a row, so those
+    // attempts would stay unverified for good.
+    preflight: async () => {
+      const images = new Set<string>();
+      for (const instance of await loadCodegenInstances(file)) {
+        images.add((instance.verifier.params as { readonly image: string }).image);
+      }
+      for (const image of images) {
+        await codeTestRunner.prepare?.(image);
+      }
     },
   };
 }

@@ -368,6 +368,18 @@ export interface Benchmark {
     instance: BenchmarkInstance,
     outcome: InstanceOutcome,
   ) => Promise<AttemptVerification | null>;
+  /**
+   * Run-level preconditions the CLI checks before anything is spent or
+   * written — the price table's discipline (ADR-0006) applied to execution:
+   * the codegen benchmark makes its verifier image local here, so a machine
+   * without Docker, or an unpullable image, refuses up front with "nothing
+   * ran" instead of at the first verification. Found late, that refusal
+   * comes after the first attempts' spend and strands their rows: resume
+   * skips any unit that has a row, so those attempts would never verify.
+   * Must throw an actionable message on refusal. Optional — benchmarks with
+   * nothing to prepare omit it.
+   */
+  readonly preflight?: () => Promise<void>;
 }
 
 export interface RunParams {

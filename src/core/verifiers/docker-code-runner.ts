@@ -1,24 +1,33 @@
 import type { CodeTestResult, CodeTestRunner, CodeTestRun } from "./mbpp-unit-tests";
 
 /**
- * The in-image driver: setup, submission, and one test embedded as base64
+ * The in-image driver: submission, setup, and one test embedded as base64
  * (no escaping hazards), asserting inside the submission's namespace. A test
  * that throws AssertionError is a *failed test*; any other error is an
  * error. Both count as failed tests upstream.
+ *
+ * The order is the dataset's: `test_setup_code` is fixture code the *hidden
+ * tests* depend on (MBPP's own field description — "necessary code to execute
+ * tests"), so it runs after the submission and before the test, and may name
+ * what the submission defines. mbpp-test-367 builds its trees from a `Node`
+ * the solution must class-define; with the setup run first, every solution —
+ * the upstream reference included — died on a setup NameError and scored 0/3
+ * (the #23 wrap-up). Invisible on the other 499 instances, whose setup is
+ * empty.
  */
 export function buildDriverScript(setup: string, submission: string, test: string): string {
   const embed = (code: string) => Buffer.from(code, "utf8").toString("base64");
   return `import base64, json, sys
 ns = {}
 try:
-    exec(base64.b64decode("${embed(setup)}").decode(), ns)
-except BaseException as e:
-    print(json.dumps({"outcome": "error", "phase": "setup", "message": repr(e)}))
-    sys.exit(0)
-try:
     exec(base64.b64decode("${embed(submission)}").decode(), ns)
 except BaseException as e:
     print(json.dumps({"outcome": "error", "phase": "load", "message": repr(e)}))
+    sys.exit(0)
+try:
+    exec(base64.b64decode("${embed(setup)}").decode(), ns)
+except BaseException as e:
+    print(json.dumps({"outcome": "error", "phase": "setup", "message": repr(e)}))
     sys.exit(0)
 try:
     exec(base64.b64decode("${embed(test)}").decode(), ns)

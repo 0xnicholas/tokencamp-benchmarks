@@ -343,6 +343,23 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
     return 2;
   }
 
+  // Execution preconditions get the price table's discipline: checked before
+  // anything is spent *or written*. The codegen benchmark makes its verifier
+  // image local here; found at the first verification instead, a missing
+  // Docker or an unpullable image refuses after the first attempts' spend —
+  // rows that resume never verifies (any unit with a row is complete) under a
+  // run directory for a run that never was.
+  if (benchmark.preflight !== undefined) {
+    try {
+      await benchmark.preflight();
+    } catch (error) {
+      console.error(
+        `${error instanceof Error ? error.message : String(error)}\n\nnothing ran — the benchmark's verifier preconditions must hold before any spend (ADR-0005)`,
+      );
+      return 2;
+    }
+  }
+
   const priceTableRef = `${DEFAULT_PRICE_TABLE_PATH}@sha256:${catalogSnapshotSha256}`;
   const tokencampVersion = tokencampVersionFromEnv(process.env);
   const epochs = args.epochs ?? benchmark.meta.defaultEpochs;
