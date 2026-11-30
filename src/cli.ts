@@ -3,7 +3,7 @@ import { assertRunId } from "./core/run-id";
 import { TokencampResolver } from "./core/adapters/tokencamp";
 import { AttemptLedger } from "./core/attempts";
 import { RunBudget } from "./core/budget";
-import { RunArtifactStore, recordAttempt } from "./core/artifacts";
+import { RunArtifactStore, recordAttempt, tokencampVersionFromEnv } from "./core/artifacts";
 import { VerificationRecorder } from "./core/verifiers/recorder";
 import { assertSandboxSpecPriced, loadPriceTable, type PriceTable } from "./core/prices";
 import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
@@ -197,15 +197,22 @@ function parseArgs(argv: readonly string[]): ParseOutcome {
     index += 2;
   }
   // One run, one identity: --resume-id already names the run it reopens.
-  if (args.runId !== undefined) {
-    if (args.resumeId !== undefined) {
-      return {
-        ok: false,
-        error: "--run-id and --resume-id both name the run identity — pass one of them",
-      };
-    }
+  if (args.runId !== undefined && args.resumeId !== undefined) {
+    return {
+      ok: false,
+      error: "--run-id and --resume-id both name the run identity — pass one of them",
+    };
+  }
+  // Both flags name the run id, and the run id is a path segment under
+  // --artifact-dir: every seam that accepts one asserts the same shape
+  // (ADR-0008 CI amendment), so a resume can never leave the artifact dir.
+  for (const [flag, value] of [
+    ["--run-id", args.runId],
+    ["--resume-id", args.resumeId],
+  ] as const) {
+    if (value === undefined) continue;
     try {
-      assertRunId(args.runId, "--run-id");
+      assertRunId(value, flag);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
@@ -336,7 +343,7 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
   }
 
   const priceTableRef = `${DEFAULT_PRICE_TABLE_PATH}@sha256:${catalogSnapshotSha256}`;
-  const tokencampVersion = process.env.TOKENCAMP_VERSION ?? null;
+  const tokencampVersion = tokencampVersionFromEnv(process.env);
   const epochs = args.epochs ?? benchmark.meta.defaultEpochs;
   const concurrency = args.concurrency ?? 8;
   const params = {

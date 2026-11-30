@@ -31,6 +31,17 @@ export interface ArtifactStoreConfig {
   readonly catalogSnapshotSha256: string;
 }
 
+/**
+ * The manifest's gateway version from the environment: null when unset. "Unset"
+ * includes the empty string, which is what GitHub Actions renders for an env
+ * mapping from an unset repository variable (`${{ vars.X }}`) — the manifest
+ * documents the version as null when unset (docs/ci.md), never "".
+ */
+export function tokencampVersionFromEnv(env: Record<string, string | undefined>): string | null {
+  const version = env.TOKENCAMP_VERSION?.trim();
+  return version ? version : null;
+}
+
 export interface RunArtifactStoreOptions {
   readonly artifactDir: string;
   readonly runId: string;

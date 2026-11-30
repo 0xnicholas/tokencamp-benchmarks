@@ -2,7 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { RunArtifactStore, computeConfigHash, recordAttempt } from "./artifacts";
+import {
+  RunArtifactStore,
+  computeConfigHash,
+  recordAttempt,
+  tokencampVersionFromEnv,
+} from "./artifacts";
 import type { RunArtifactStoreOptions } from "./artifacts";
 import { RunBudget } from "./budget";
 import { loadPriceTable } from "./prices";
@@ -99,6 +104,19 @@ async function makeStore(
   });
   return { store, dir };
 }
+
+describe("tokencampVersionFromEnv — the manifest's null-when-unset contract", () => {
+  test('unset and empty both mean null — GitHub Actions renders an unset repository variable as ""', () => {
+    expect(tokencampVersionFromEnv({})).toBeNull();
+    expect(tokencampVersionFromEnv({ TOKENCAMP_VERSION: "" })).toBeNull();
+    expect(tokencampVersionFromEnv({ TOKENCAMP_VERSION: "   " })).toBeNull();
+  });
+
+  test("a set version is carried verbatim (trimmed)", () => {
+    expect(tokencampVersionFromEnv({ TOKENCAMP_VERSION: "2026.11.1" })).toBe("2026.11.1");
+    expect(tokencampVersionFromEnv({ TOKENCAMP_VERSION: " 2026.11.1 " })).toBe("2026.11.1");
+  });
+});
 
 describe("RunArtifactStore.init — fresh run", () => {
   test("creates <artifact-dir>/<runId>/ and writes the manifest", async () => {

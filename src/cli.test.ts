@@ -39,4 +39,24 @@ describe("bench CLI: run identity", () => {
     expect(result.exitCode).toBe(2);
     expect(result.stderr).toContain("--run-id and --resume-id");
   });
+
+  test("--resume-id is the same run-id seam: an escaping id is refused before anything runs", () => {
+    const result = runCli(["--resume-id", "../escape", "--artifact-dir", "artifacts"]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("not a legal run id");
+  });
+
+  test("--resume-id accepts a legal id (parsed, then refused on the unknown benchmark)", () => {
+    const result = runCli([
+      "--resume-id",
+      "20261129-19543728112-gpqa",
+      "--artifact-dir",
+      "artifacts",
+      "--benchmark",
+      "not-a-benchmark",
+    ]);
+    expect(result.exitCode).toBe(2);
+    expect(result.stderr).toContain("unknown benchmark");
+    expect(result.stderr).not.toContain("not a legal run id");
+  });
 });
