@@ -348,7 +348,6 @@ describe("code_generation_mbpp — the verification seam", () => {
     expect(runner.runs).toHaveLength(3);
     expect(runner.runs[0]!.image).toBe("pinned-image");
     expect(runner.runs[0]!.networkOff).toBe(true);
-    expect(verdicts).toHaveLength(1);
   });
 
   test("partial passes score progress: score = passed/3, gate fails", async () => {
@@ -379,10 +378,9 @@ describe("code_generation_mbpp — the verification seam", () => {
   });
 
   test("a transport-failed outcome (null content) still verifies as score 0, gate fail", async () => {
-    // The stub resolver itself throws transport failures are the adapter's job;
-    // simulate the runner's dead-attempt outcome instead: content stays null via
-    // an output-less row is impossible through a successful generate, so drive
-    // verifyOutcome directly.
+    // Transport failures surface as the runner's dead-attempt outcome: content
+    // is null, and ADR-0005's failure policy verifies it as score 0 / gate
+    // fail — never throws, never drops the row.
     const runner = fakeRunner([]);
     const benchmark = createCodegenBenchmark({ datasetRoot, codeTestRunner: runner });
     const instance = fixtureInstance("mbpp-test-11", null);

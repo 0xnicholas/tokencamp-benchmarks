@@ -38,3 +38,7 @@ All public seeds are pre-2023 and heavily trained on, except the ExtractBench sl
 - The mechanical work — fetching, pinning, deriving, writing JSONL, the schema file, and the calibration run — lives in the "Freeze and vendor the v1 task datasets" task ticket; the calibration phase waits on the model matrix and the harness core.
 - DROP's CC BY-SA requires attribution and share-alike: the vendored slice keeps its license notice in `pins.json`.
 - Published scores before calibration carry no difficulty; after calibration they carry tiers and baseline pass rates.
+
+## Amendment (2026-11-30, codegen-benchmark build #23)
+
+The derivation rule above reads "codegen = prompt + function signature"; the frozen schema (#14) and the MBPP benchmark's Task Configuration (#23) refine it: the codegen Initial State also carries `test_setup_code` (empty on 499/500 instances), and the prompt template renders it as a setup section only when non-empty. The output rule — the model returns the complete function definition and nothing else — is part of the prompt template, pinned via `taskConfiguration` so a wording change moves the configHash (ADR-0002).
