@@ -63,7 +63,7 @@
       "sha256": "2b99b7ef661154c8f3655701eb7dc3e9a521dccffac913877ec786c9291f07ac",
       "license": "Apache-2.0",
       "attribution": "ExtractBench, LlamaIndex — https://huggingface.co/datasets/llamaindex/ExtractBench (Apache-2.0); source documents are public records.",
-      "derivation": "short, then medium, then long split documents in id order, mined for exact-match fields: leaves of expected_output whose field_rule comparator is a string comparison (exact / case_insensitive / enum / name / address / phone), record lists excluded. A document is adopted when at least 3 such golden values survive PDF text extraction (punctuation/whitespace-insensitive check); only those answerable fields are kept as keys. document = normalized PDF text (unpdf).",
+      "derivation": "short, then medium, then long split documents in id order, mined for string-comparator fields: leaves of expected_output whose field_rule comparator is a string comparison (exact / case_insensitive / enum / name / address / phone), record lists excluded. A document is adopted when at least 3 such golden values survive PDF text extraction under a punctuation/whitespace-insensitive check; only those answerable under that check are kept as keys (164 frozen values still miss the vendored text literally — ADR-0003's #24 wrap-up amendment). document = normalized PDF text (unpdf).",
       "source": {
         "url": "https://huggingface.co/datasets/llamaindex/ExtractBench/tree/cf8568882e56774bc550a58e054d88620176eb27",
         "revision": "cf8568882e56774bc550a58e054d88620176eb27",

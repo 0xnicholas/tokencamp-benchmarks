@@ -246,6 +246,25 @@ describe("renderExtractionPrompt", () => {
     expect(renderedKeyLines(renderExtractionPrompt(instance))).toEqual(["z_key", "a_key", "m_key"]);
   });
 
+  test("dotted golden paths render as literal flat keys, and the prompt says so", () => {
+    // The ExtractBench slice flattens nested schemas to dotted paths (14
+    // instances, 131 fields); the verifier reads the dotted string as one key,
+    // so the Task Configuration must forbid the conventional nested object.
+    const instance = extractbenchFixture({
+      initial_state: {
+        document: "D",
+        keys: ["vendor.name", "vendor.address.city"],
+      },
+    });
+    const prompt = renderExtractionPrompt(instance);
+    expect(renderedKeyLines(prompt)).toEqual(["vendor.name", "vendor.address.city"]);
+    expect(prompt).toContain("literal, flat JSON keys");
+    expect(prompt).toContain("not a nested object");
+    // Values the PDF text splits across lines are joined, not copied with the
+    // newline (ADR-0003's #24 wrap-up amendment).
+    expect(prompt).toContain("line breaks inside a value joined into one line");
+  });
+
   test("same source row, same prompt — rendering is deterministic and mutation-free", () => {
     const instance = extractbenchFixture();
     expect(renderExtractionPrompt(instance)).toBe(renderExtractionPrompt(instance));
@@ -319,10 +338,23 @@ describe("structured_extraction — instance loading", () => {
       );
     expect(mismatched.map((instance) => instance.id)).toEqual([]);
     // The pinned seed order and per-seed counts, so --start/--end slicing is
-    // stable across refreezes. (The extractbench exact-match slice spans the
-    // short and medium splits: 98 short- + 2 medium-prefixed ids.)
+    // stable across refreezes. (The extractbench slice spans the short and
+    // medium splits: 94 short- + 6 medium-prefixed ids.)
     expect(instances.filter((i) => i.id.startsWith("extractbench-"))).toHaveLength(100);
     expect(instances.filter((i) => i.id.startsWith("synthetic-ext-"))).toHaveLength(150);
+    // The flat-key rule is not vacuous: the real-document seed carries dotted
+    // golden paths, which a nested answer would miss (ADR-0003 #24 wrap-up).
+    const dotted = (instances as ExtractionInstance[]).filter((instance) =>
+      instance.initial_state.keys.some((key) => key.includes(".")),
+    );
+    expect(dotted).toHaveLength(14);
+    expect(
+      dotted.reduce(
+        (count, instance) =>
+          count + instance.initial_state.keys.filter((key) => key.includes(".")).length,
+        0,
+      ),
+    ).toBe(131);
   });
 });
 

@@ -10,14 +10,20 @@
  * a second registry id would duplicate the configHash, not distinguish it.
  * `loadInstances` composes one loader per seed, extractbench first, synthetic
  * second (the pinned order `--start/--end/--limit` slicing sees; instance ids
- * stay seed-prefixed: `extractbench-short-*`, `synthetic-ext-*`). The GLOSSARY
- * defines a Task Type by verification method, and the summary/report tables
- * group by benchmark id — one id keeps structured extraction one task type in
- * every published aggregate.
+ * stay seed-prefixed: `extractbench-*`, `synthetic-ext-*` — 94 of the 100
+ * extractbench ids are `extractbench-short-*` and 6 are
+ * `extractbench-medium-*`). The GLOSSARY defines a Task Type by verification
+ * method, and the summary/report tables group by benchmark id — one id keeps
+ * structured extraction one task type in every published aggregate.
  *
  * The prompt pins the output format the verifier grades: one JSON object with
- * exactly the listed keys, no prose, no markdown fences. ADR-0005 scores the
- * raw output verbatim — formatting is the Task Configuration's job, not the
+ * exactly the listed keys — literal flat keys, so a dotted path like
+ * `vendor.address.street` is one key, not a nested object — no prose, no
+ * markdown fences. Values are taken from the document without paraphrase,
+ * with any line breaks joined: the vendored real-document text breaks values
+ * across lines, and ADR-0003's #24 wrap-up amendment records where exact
+ * scoring still cannot reproduce the annotation. ADR-0005 scores the raw
+ * output verbatim — formatting is the Task Configuration's job, not the
  * verifier's — so a fence-wrapped answer fails as malformed output (score 0,
  * gate fail, attempt still counted).
  *
@@ -71,7 +77,7 @@ Document:
 Keys to extract:
 {keys_list}
 
-Respond with one JSON object that has exactly the listed keys — each key mapped to its value as a string, exactly as it appears in the document — and no other keys. Respond with the JSON object alone and nothing else: no prose, no markdown fences, no commentary.`;
+Respond with one JSON object that has exactly the listed keys — each key mapped to its value as a string, taken from the document without paraphrasing, with any line breaks inside a value joined into one line — and no other keys. The listed keys are literal, flat JSON keys: a key that contains a dot is one key with a dot in it, not a nested object. Respond with the JSON object alone and nothing else: no prose, no markdown fences, no commentary.`;
 
 /** Rendered once per key of `initial_state.keys`, in order, under "Keys to extract:". */
 export const EXTRACTION_KEYS_LINE_TEMPLATE = "- {key}";
@@ -90,13 +96,6 @@ export interface ExtractionBenchmarkOptions {
   /** Instance-file paths relative to datasetRoot; defaults to both frozen seeds. */
   readonly datasetPaths?: readonly string[];
 }
-
-/**
- * Fill every `{token}` in one pass over the original template (core/template):
- * inserted values are never rescanned, so a document that itself contains
- * `{keys_list}` (or any other token) renders verbatim instead of being
- * substituted.
- */
 
 /** Load one seed file and require every row to be a structured-extraction instance. */
 function loadExtractionInstances(file: string): readonly ExtractionInstance[] {
@@ -197,7 +196,11 @@ export function renderExtractionKeysList(keys: readonly string[]): string {
   return keys.map((key) => fillAll(EXTRACTION_KEYS_LINE_TEMPLATE, { "{key}": key })).join("\n");
 }
 
-/** Deterministic prompt for one instance: same source row, same prompt. */
+/**
+ * Deterministic prompt for one instance: same source row, same prompt.
+ * `fillAll` renders in one pass over the template, so inserted text is never
+ * rescanned (a document containing a token lookalike renders verbatim).
+ */
 export function renderExtractionPrompt(instance: ExtractionInstance): string {
   const { document, keys } = instance.initial_state;
   return fillAll(EXTRACTION_PROMPT_TEMPLATE, {

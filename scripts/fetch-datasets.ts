@@ -205,7 +205,8 @@ async function fetchExtractBenchRows(): Promise<{ rows: ExtractBenchRow[]; revis
   const apiUrl = `${HF_MIRROR}/api/datasets/${EXTRACTBENCH_REPO}`;
   const meta = (await (await request(apiUrl)).json()) as { sha: string };
   const rows: ExtractBenchRow[] = [];
-  // The slice is drawn from the short split only (≤10 pages, cheapest PDF text extraction).
+  // Candidates come from all three splits; selection scans short → medium → long
+  // in id order and stops at the target (the v1 freeze is 94 short + 6 medium).
   for (const split of ["short", "medium", "long"]) {
     const text = await fetchText(
       `${HF_MIRROR}/datasets/${EXTRACTBENCH_REPO}/resolve/main/${split}.jsonl`,
@@ -395,14 +396,17 @@ async function extractBenchText(row: ExtractBenchRow): Promise<string> {
   return document;
 }
 
-const MIN_EXACT_FIELDS = 3;
+const MIN_ANSWERABLE_FIELDS = 3;
 
 /**
- * The ExtractBench slice (ADR-0003: "exact-match fields only on the ExtractBench
- * slice"). A document qualifies when PDF text extraction preserves at least
- * MIN_EXACT_FIELDS golden values that are plain strings compared with a string
- * comparator (record lists are out of the slice); only those answerable fields
- * are kept, so every instance can be solved from its vendored text.
+ * The ExtractBench slice (ADR-0003: string-comparator fields only; the
+ * "exact-match" label is corrected in that ADR's #24 wrap-up amendment). A
+ * document qualifies when PDF text extraction preserves at least
+ * MIN_ANSWERABLE_FIELDS golden values that are plain strings compared with a string
+ * comparator (record lists are out of the slice); only those answerable under
+ * the punctuation/whitespace-insensitive squash check are kept. That check is
+ * looser than ADR-0005's exact comparison, so 164 frozen values still miss the
+ * vendored text literally (disclosed in the same amendment).
  *
  * Candidates are scanned short → medium → long, each in id order: deterministic,
  * and it keeps the slice biased toward the cheapest documents (the long split is
@@ -439,7 +443,7 @@ async function selectExtractBench(
       if (trimmed.length === 0) continue;
       candidatesFields[path] = trimmed;
     }
-    if (Object.keys(candidatesFields).length < MIN_EXACT_FIELDS) continue;
+    if (Object.keys(candidatesFields).length < MIN_ANSWERABLE_FIELDS) continue;
 
     const document = await extractBenchText(row);
     if (document.length < 500) continue;
@@ -448,7 +452,7 @@ async function selectExtractBench(
     for (const [path, value] of Object.entries(candidatesFields)) {
       if (haystack.includes(squash(value))) fields[path] = value;
     }
-    if (Object.keys(fields).length < MIN_EXACT_FIELDS) continue;
+    if (Object.keys(fields).length < MIN_ANSWERABLE_FIELDS) continue;
     selections.push({ row, document, fields });
   }
   return selections;
@@ -1085,7 +1089,7 @@ async function buildTaskPins(): Promise<{
   const selections = await selectExtractBench(extractBench.rows, 100);
   const extractBenchInstances = buildExtractBench(selections, extractBench.revision);
   console.log(
-    `  ${extractBenchInstances.length} exact-match instances @ ${extractBench.revision.slice(0, 12)}`,
+    `  ${extractBenchInstances.length} string-comparator instances @ ${extractBench.revision.slice(0, 12)}`,
   );
 
   console.log("→ Synthetic extraction generator (in-house)");
@@ -1158,7 +1162,7 @@ async function buildTaskPins(): Promise<{
       attribution:
         "ExtractBench, LlamaIndex — https://huggingface.co/datasets/llamaindex/ExtractBench (Apache-2.0); source documents are public records.",
       derivation:
-        "short, then medium, then long split documents in id order, mined for exact-match fields: leaves of expected_output whose field_rule comparator is a string comparison (exact / case_insensitive / enum / name / address / phone), record lists excluded. A document is adopted when at least 3 such golden values survive PDF text extraction (punctuation/whitespace-insensitive check); only those answerable fields are kept as keys. document = normalized PDF text (unpdf).",
+        "short, then medium, then long split documents in id order, mined for string-comparator fields: leaves of expected_output whose field_rule comparator is a string comparison (exact / case_insensitive / enum / name / address / phone), record lists excluded. A document is adopted when at least 3 such golden values survive PDF text extraction under a punctuation/whitespace-insensitive check; only those answerable under that check are kept as keys (164 frozen values still miss the vendored text literally — ADR-0003's #24 wrap-up amendment). document = normalized PDF text (unpdf).",
       source: {
         url: `https://huggingface.co/datasets/llamaindex/ExtractBench/tree/${extractBench.revision}`,
         revision: extractBench.revision,
