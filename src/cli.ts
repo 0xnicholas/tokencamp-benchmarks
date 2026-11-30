@@ -9,6 +9,7 @@ import { assertSandboxSpecPriced, loadPriceTable, type PriceTable } from "./core
 import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
 import { runBenchmark } from "./core/runner";
 import { computeRunScores, scoredRowsFromAttempts } from "./core/scores";
+import { registerCodegenBenchmark } from "./benchmarks/task/codegen";
 import { registerAgenticBenchmarks } from "./benchmarks/task/agentic-repo-task";
 import { registerModelBenchmarks } from "./benchmarks/model/register";
 import type { GenerationResolver, OutcomeRow, RunScores } from "./core/types";
@@ -510,6 +511,10 @@ registerAgenticBenchmarks({
 // The model layer's benchmarks (Token Economics) register alongside them, so
 // `--list` shows all of v1's benchmarks in one place.
 registerModelBenchmarks();
+// The MBPP code-generation benchmark (ticket #23): the first single-shot task
+// type. Its verifier runs Docker at verification time only, so registration is
+// side-effect-free; tests inject the in-memory code-test runner.
+registerCodegenBenchmark();
 
 if (parsed.args.list) {
   printList();
