@@ -42,3 +42,7 @@ All public seeds are pre-2023 and heavily trained on, except the ExtractBench sl
 ## Amendment (2026-11-30, codegen-benchmark build #23)
 
 The derivation rule above reads "codegen = prompt + function signature"; the frozen schema (#14) and the MBPP benchmark's Task Configuration (#23) refine it: the codegen Initial State also carries `test_setup_code` (empty on 499/500 instances), and the prompt template renders it as a setup section only when non-empty. The output rule — the model returns the complete function definition and nothing else — is part of the prompt template, pinned via `taskConfiguration` so a wording change moves the configHash (ADR-0002).
+
+### Amendment to the amendment (2026-11-30, codegen-benchmark wrap-up #23)
+
+Dataset disclosure, no re-freeze: mbpp-test-367 — the one instance with a non-empty `test_setup_code` — carries `function_signature: "def __init__(self, data)"` and `entry_point: "__init__"`, upstream's first `def` in a reference solution that class-defines `Node` before `is_tree_balanced`; the hidden tests call `is_tree_balanced`. The prompt's signature line therefore misstates the task, and the instance is winnable only by a submission that defines both. The #23 resolution's "structurally unwinnable as vendored" verdict was the verifier driver's execution order, not the data's (corrected in ADR-0005's #23 wrap-up amendment); the setup's CRLF line endings are upstream bytes and render verbatim. Disclosed here; the file stays byte-pinned, and calibration (#26) places the instance where the baseline pass rate lands.
