@@ -10,6 +10,7 @@ import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
 import { runBenchmark } from "./core/runner";
 import { computeRunScores, scoredRowsFromAttempts } from "./core/scores";
 import { registerCodegenBenchmark } from "./benchmarks/task/codegen";
+import { registerExtractionBenchmark } from "./benchmarks/task/extraction";
 import { registerAgenticBenchmarks } from "./benchmarks/task/agentic-repo-task";
 import { registerModelBenchmarks } from "./benchmarks/model/register";
 import type { GenerationResolver, OutcomeRow, RunScores } from "./core/types";
@@ -532,6 +533,10 @@ registerModelBenchmarks();
 // type. Its verifier runs Docker at verification time only, so registration is
 // side-effect-free; tests inject the in-memory code-test runner.
 registerCodegenBenchmark();
+// The structured-extraction benchmark (ticket #24): both vendored seeds, one
+// id. Its verifier (golden_fields_exact) is pure and in-process, so
+// registration is side-effect-free and no preflight is needed.
+registerExtractionBenchmark();
 
 if (parsed.args.list) {
   printList();

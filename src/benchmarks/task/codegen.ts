@@ -17,7 +17,12 @@
  */
 
 import path from "node:path";
-import { loadInstanceFile, type CodegenInstance, type TaskInstance } from "../../core/datasets";
+import {
+  instanceTiersOf,
+  loadInstanceFile,
+  type CodegenInstance,
+  type TaskInstance,
+} from "../../core/datasets";
 import { runVerifier, type CodeTestRunner } from "../../core/verifiers";
 import { DockerCodeTestRunner } from "../../core/verifiers/docker-code-runner";
 import { registerBenchmark } from "../../core/registry";
@@ -103,16 +108,6 @@ function loadCodegenInstances(file: string): readonly CodegenInstance[] {
   return instances as CodegenInstance[];
 }
 
-function tiersOf(instances: readonly CodegenInstance[]): ReadonlyMap<string, string> {
-  const tiers = new Map<string, string>();
-  for (const instance of instances) {
-    if (instance.difficulty !== null) {
-      tiers.set(instance.id, instance.difficulty.tier);
-    }
-  }
-  return tiers;
-}
-
 export function createCodegenBenchmark(options: CodegenBenchmarkOptions = {}): Benchmark & {
   readonly taskConfiguration: CodegenTaskConfiguration;
   readonly instanceTiers: () => Promise<ReadonlyMap<string, string>>;
@@ -136,7 +131,7 @@ export function createCodegenBenchmark(options: CodegenBenchmarkOptions = {}): B
     },
     taskConfiguration,
     loadInstances: async (): Promise<readonly BenchmarkInstance[]> => loadCodegenInstances(file),
-    instanceTiers: async () => tiersOf(await loadCodegenInstances(file)),
+    instanceTiers: async () => instanceTiersOf(await loadCodegenInstances(file)),
     runInstance: async (
       instance: BenchmarkInstance,
       ctx: InstanceContext,

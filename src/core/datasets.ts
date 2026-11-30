@@ -62,6 +62,24 @@ export interface DifficultyRecord {
   readonly calibrated_at: string;
 }
 
+/**
+ * Instance id → difficulty tier from the frozen dataset (ADR-0003), for the
+ * benchmarks' `instanceTiers` seam: pre-calibration every record is null, so
+ * the map excludes those ids. Shared by every task benchmark — the tier lives
+ * on the Task Instance envelope, not on any one benchmark.
+ */
+export function instanceTiersOf(
+  instances: readonly { readonly id: string; readonly difficulty: DifficultyRecord | null }[],
+): ReadonlyMap<string, string> {
+  const tiers = new Map<string, string>();
+  for (const instance of instances) {
+    if (instance.difficulty !== null) {
+      tiers.set(instance.id, instance.difficulty.tier);
+    }
+  }
+  return tiers;
+}
+
 export interface ContaminationDisclosure {
   readonly disclosed: boolean;
   readonly notes: string;

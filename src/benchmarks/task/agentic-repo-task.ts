@@ -18,7 +18,12 @@
  */
 
 import path from "node:path";
-import { loadInstanceFile, VERIFIER_PARAMS, type AgenticInstance } from "../../core/datasets";
+import {
+  instanceTiersOf,
+  loadInstanceFile,
+  VERIFIER_PARAMS,
+  type AgenticInstance,
+} from "../../core/datasets";
 import {
   DockerCli,
   SANDBOX_SPEC_V1,
@@ -126,16 +131,6 @@ function swebenchVerifierBudgets(): { perTestTimeoutMs: number; suiteTimeoutMs: 
   };
 }
 
-function tiersOf(instances: readonly AgenticInstance[]): ReadonlyMap<string, string> {
-  const tiers = new Map<string, string>();
-  for (const instance of instances) {
-    if (instance.difficulty !== null) {
-      tiers.set(instance.id, instance.difficulty.tier);
-    }
-  }
-  return tiers;
-}
-
 /** The initial conversation: rendered system prompt + a one-line kickoff. */
 function initialMessages(
   template: PromptTemplate,
@@ -184,7 +179,7 @@ export function createAgenticRepoTaskBenchmark(options: AgenticBenchmarkOptions 
     },
     taskConfiguration,
     loadInstances: async () => loadAgenticInstances(file),
-    instanceTiers: async () => tiersOf(await loadAgenticInstances(file)),
+    instanceTiers: async () => instanceTiersOf(await loadAgenticInstances(file)),
     runInstance: async (
       instance: BenchmarkInstance,
       ctx: InstanceContext,
@@ -288,7 +283,7 @@ export function createAgenticRepoTaskSingleShotBenchmark(
     },
     taskConfiguration,
     loadInstances: async () => loadAgenticInstances(file),
-    instanceTiers: async () => tiersOf(await loadAgenticInstances(file)),
+    instanceTiers: async () => instanceTiersOf(await loadAgenticInstances(file)),
     runInstance: async (
       instance: BenchmarkInstance,
       ctx: InstanceContext,
