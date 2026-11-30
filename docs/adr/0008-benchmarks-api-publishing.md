@@ -179,3 +179,35 @@ leaves unproven:
   one-time setup and a paid dispatch, and the task-layer benchmarks (#23–#25) have not
   landed — so the first real run, and the `ci/plan.json` entries for the remaining task
   benchmarks, are a follow-up ticket (`docs/ci.md` is the runbook).
+
+## Amendment (2026-11-30, CI pipeline wrap-up #22)
+
+The wrap-up check (full suite, typecheck, lint, format, datasets green at HEAD,
+actionlint over all three workflows; every resolution claim re-verified against the
+code) found two run-identity seams that bypassed their contracts, fixed at the seam:
+
+- **`--resume-id` skipped the run-id shape gate.** Every other seam that accepts a run
+  id (`--run-id`, publish-runs' `--run-id`, discovered artifact-directory names)
+  asserts the `[A-Za-z0-9][A-Za-z0-9._-]*` shape; `--resume-id` joined its value into
+  the artifact path raw, so `--resume-id ../x` could reopen a directory outside
+  `--artifact-dir` — contradicting the invariant this amendment records ("a run id can
+  never leave its directory"). The publish path was never reachable from this
+  (publish-runs re-asserts every name it discovers), so the fix is defense-in-depth on
+  the local seam, at the same gate `--run-id` already sits behind.
+- **A CI run with `TOKENCAMP_VERSION` unset published `tokencampVersion: ""` into its
+  manifest**, where `docs/ci.md` documents "null when unset": GitHub Actions renders an
+  env mapping from an unset repository variable as `""`, and the CLI's `?? null` only
+  converts `undefined`. The normalization now lives with the manifest contract
+  (`tokencampVersionFromEnv` in `src/core/artifacts.ts`, pinned by tests): unset,
+  empty, and whitespace-only all mean null.
+
+Decision, considered on #15's facts and declined: **full settlement is not a publish
+precondition.** The payload discloses settle gaps mechanically (`settleCoverage` →
+"N of M attempts lack a settled cost"), so a partially settled run publishes honestly
+labelled rather than being withheld; a gate would trade a whole run's evidence for a
+settle hiccup, and the append-only tree would carry a hole nothing later fills.
+Disclosure is the gate; consumers judge coverage from the payload.
+
+Checked and fine: a dispatch where every run dies before writing artifacts downloads
+zero artifacts, and `publish-runs.ts`'s own refusal ("no finished runs in artifacts")
+is what goes red — no opaque tool error on that path.

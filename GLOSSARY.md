@@ -97,6 +97,10 @@ One dated, reproducible execution of a benchmark layer against a pinned set of c
 The reviewed list of benchmark runs a CI dispatch performs — benchmark, model set, epochs, concurrency, spend cap, runner requirements (`ci/plan.json`). Expanded into one job per configuration; the harness CLI runs one configuration per process.
 _Avoid_: matrix (that is the expanded form), pipeline config
 
+**Dry Run**:
+A dispatch mode that exercises the publish path with fixture runs against the scratch branch (`benchmarks-api-dryrun`), spending nothing and never touching the public **Benchmarks API**.
+_Avoid_: smoke test, rehearsal
+
 **Attempt** (尝试):
 One outcome-producing evaluation of a Task Instance by a Task Configuration: a single model call for single-shot types, a full Agent Loop for the agentic repo task. Every attempt's spend counts toward CPET.
 _Avoid_: Confusing with Epoch — an Epoch is the repeated evaluation of an instance; an Attempt is one evaluation's outcome.
