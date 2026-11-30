@@ -10,6 +10,7 @@ import { allBenchmarks, benchmarkIds, getBenchmark } from "./core/registry";
 import { runBenchmark } from "./core/runner";
 import { computeRunScores, scoredRowsFromAttempts } from "./core/scores";
 import { registerCodegenBenchmark } from "./benchmarks/task/codegen";
+import { registerCorpusQaBenchmark } from "./benchmarks/task/corpus-qa";
 import { registerExtractionBenchmark } from "./benchmarks/task/extraction";
 import { registerAgenticBenchmarks } from "./benchmarks/task/agentic-repo-task";
 import { registerModelBenchmarks } from "./benchmarks/model/register";
@@ -537,6 +538,10 @@ registerCodegenBenchmark();
 // id. Its verifier (golden_fields_exact) is pure and in-process, so
 // registration is side-effect-free and no preflight is needed.
 registerExtractionBenchmark();
+// The corpus Q&A benchmark (ticket #25): the frozen DROP stratified sample.
+// Its verifier (drop_em_f1) is pure and in-process, so registration is
+// side-effect-free and no preflight is needed.
+registerCorpusQaBenchmark();
 
 if (parsed.args.list) {
   printList();

@@ -168,6 +168,10 @@ The deterministic check of a Task Type that compares a task outcome against the 
 A per-Task-Instance attribute derived post-hoc from Baseline Pass Rate, in three tiers (easy / medium / hard) computed per Task Type.
 _Avoid_: Human-rated difficulty, hardness label
 
+**Stratum** (分层):
+One answer-type class (span / number / date) of the frozen corpus Q&A sample — the dataset's stratification variable and, until calibration fills Difficulty, that benchmark's per-row reporting slice. A stratification attribute, not Difficulty.
+_Avoid_: Difficulty tier, answer type label (when referring to the row slice)
+
 **Baseline Pass Rate** (基线通过率):
 The pass rate of the Calibration Configuration over repeated runs of a Task Instance, produced by a Calibration Run. The basis for Difficulty.
 _Avoid_: Score, ranking
