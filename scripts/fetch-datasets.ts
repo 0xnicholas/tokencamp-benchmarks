@@ -35,6 +35,7 @@ import {
 import { canonicalJson } from "../src/core/artifacts";
 import { seededPermutation } from "../src/benchmarks/model/mcq/shuffle";
 import { buildHumanEvalInstance } from "../src/benchmarks/model/human-eval/freeze";
+import { INSTRUCTION_IDS } from "../src/benchmarks/model/ifeval/instructions";
 import { SYNTHETIC_PER_TEMPLATE, generateSyntheticInstances } from "./seeds/synthetic-extraction";
 
 /**
@@ -775,6 +776,12 @@ const MMLU_PRO_FEW_SHOT_PER_CATEGORY = 5;
  */
 const HUMAN_EVAL_REPO = "openai/human-eval";
 const HUMAN_EVAL_SHA = "b9453e8f1865df0a0057a1383767caa400acfbcf";
+
+/** IFEval pins: the latest commit that touched instruction_following_eval (verified 2026-12-01). */
+const IFEVAL_REPO = "google-research/google-research";
+const IFEVAL_SHA = "e6890f85757dd84e27ca6df2dd30651dafad28e0";
+const IFEVAL_INPUT_PATH = "instruction_following_eval/data/input_data.jsonl";
+const IFEVAL_INPUT_CACHE = "model/ifeval-input.jsonl.api.json";
 const HUMAN_EVAL_TARBALL_CACHE = "model/human-eval.tar.gz";
 const HUMAN_EVAL_DATA_SUFFIX = "data/HumanEval.jsonl.gz";
 
@@ -785,6 +792,8 @@ const MODEL_CONTAMINATION = {
     "MMLU-Pro (2024) questions are public, and it is adapted from MMLU and other public sources — less saturated than MMLU, but not uncontaminated. Disclosed, not mitigated.",
   human_eval:
     "HumanEval (2021) is one of the most widely used code benchmarks and is heavily represented in public training corpora, including mixes derived from GitHub; scores are contaminated by construction. Disclosed, not mitigated (ADR-0003's disclose-don't-mitigate policy applied to the model layer).",
+  ifeval:
+    "IFEval (2023) is public and widely reproduced in eval harnesses and papers, so its prompts are heavily represented in public training corpora. Disclosed, not mitigated (ADR-0003's disclose-don't-mitigate policy applied to the model layer).",
 } as const;
 
 async function hfDatasetRevision(repo: string): Promise<string> {
@@ -1066,6 +1075,113 @@ async function fetchHumanEval(): Promise<HumanEvalSeed> {
  * `canonical_solution` field is dropped here, at the only place it exists).
  * Shared by the full re-freeze and the `--model-benchmark human_eval` scope.
  */
+/**
+ * Freezes IFEval into the vendored model-layer tree: 541 Model Instances
+ * carrying the upstream prompt verbatim and the instruction ids + kwargs that
+ * grade it. The instruction-checking Python is not vendored — it is ported to
+ * `src/benchmarks/model/ifeval/` — so the freeze validates each row's ids
+ * against the ported registry and refuses a freeze the checkers could not
+ * score. Shared by the full re-freeze and the `--model-benchmark ifeval` scope.
+ */
+interface IfEvalRow {
+  readonly key: number;
+  readonly prompt: string;
+  readonly instruction_id_list: readonly string[];
+  readonly kwargs: readonly (Readonly<Record<string, string | number | readonly string[] | null>> &
+    object)[];
+}
+
+interface IfEvalSeed {
+  readonly rows: readonly IfEvalRow[];
+  readonly sourceSha256: string;
+}
+
+/**
+ * Fetches `input_data.jsonl` through GitHub's contents API — the freeze
+ * environment blocks `raw.githubusercontent.com` (the pins discipline applied
+ * to IFEval; the response is the pinned blob's base64).
+ */
+async function fetchIfEvalInput(): Promise<IfEvalSeed> {
+  const apiResponse = await cachedBytes(
+    IFEVAL_INPUT_CACHE,
+    `https://api.github.com/repos/${IFEVAL_REPO}/contents/${IFEVAL_INPUT_PATH}?ref=${IFEVAL_SHA}`,
+  );
+  const { content } = JSON.parse(new TextDecoder().decode(apiResponse)) as { content: string };
+  const jsonl = Buffer.from(content.replace(/\n/g, ""), "base64").toString("utf8");
+  const rows = jsonl
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as IfEvalRow);
+  return { rows, sourceSha256: sha256Hex(jsonl) };
+}
+
+async function buildIfEvalPin(): Promise<ModelDatasetPin> {
+  const ifeval = await fetchIfEvalInput();
+  for (const row of ifeval.rows) {
+    if (row.kwargs.length !== row.instruction_id_list.length) {
+      throw new Error(
+        `ifeval key ${row.key}: ${row.instruction_id_list.length} instructions but ${row.kwargs.length} kwarg objects`,
+      );
+    }
+    for (const instructionId of row.instruction_id_list) {
+      if (!(INSTRUCTION_IDS as readonly string[]).includes(instructionId)) {
+        throw new Error(
+          `ifeval key ${row.key}: instruction id "${instructionId}" is not in the ported registry (instructions.ts INSTRUCTION_IDS)`,
+        );
+      }
+    }
+    // The canonical build_description draws *random* defaults when a kwarg is
+    // None; a frozen dataset with one could not be scored reproducibly.
+    for (const kw of row.kwargs) {
+      for (const [key, value] of Object.entries(kw)) {
+        if (value === null) {
+          throw new Error(
+            `ifeval key ${row.key}: kwarg "${key}" is null — the canonical checker would randomize`,
+          );
+        }
+      }
+    }
+  }
+  const seedRef: SeedRef = {
+    name: "ifeval",
+    version: `${IFEVAL_REPO}@${IFEVAL_SHA}`,
+    license: "Apache-2.0",
+    source_url: `https://github.com/${IFEVAL_REPO}/tree/${IFEVAL_SHA}`,
+  };
+  const instances = ifeval.rows.map((row) => ({
+    id: `ifeval-${row.key}`,
+    benchmark: "ifeval" as const,
+    seed: seedRef,
+    input: { prompt: row.prompt },
+    target: { instruction_id_list: row.instruction_id_list, kwargs: row.kwargs },
+    contamination: { disclosed: true, notes: MODEL_CONTAMINATION.ifeval },
+  }));
+  const path = join(MODEL_DIR, "ifeval", "instances.jsonl");
+  const sha256 = writeFileWithHash(join(DATASETS_DIR, path), toLines(instances));
+  console.log(`  ${instances.length} instances (instruction-checking Python ported, not vendored)`);
+  return {
+    benchmark: "ifeval",
+    seed: "ifeval",
+    path: `datasets/${path}`,
+    vendored: true,
+    instances: instances.length,
+    sha256,
+    license: "Apache-2.0",
+    attribution:
+      "IFEval (Zhou et al. 2023), Google Research — https://github.com/google-research/google-research/tree/master/instruction_following_eval. Apache-2.0.",
+    derivation:
+      "The 541 prompts of instruction_following_eval/data/input_data.jsonl in file order, fetched through GitHub's contents API at the pinned commit. id = ifeval-<upstream key>; input.prompt = the upstream prompt verbatim; target carries instruction_id_list and kwargs verbatim (validated complete at freeze: no nulls, every id in the ported registry — the canonical build_description's random defaults never fire, so scoring is deterministic). The instruction-checking Python is not vendored; it is ported to src/benchmarks/model/ifeval/ (25 checkers, strict/loose composition, four run-level metrics), with the punkt sentence tokenizer parameters and langdetect profiles vendored alongside.",
+    source: {
+      url: `https://github.com/${IFEVAL_REPO}/blob/${IFEVAL_SHA}/${IFEVAL_INPUT_PATH}`,
+      revision: IFEVAL_SHA,
+      license: "Apache-2.0",
+      sha256: ifeval.sourceSha256,
+    },
+    contamination: { disclosed: true, notes: MODEL_CONTAMINATION.ifeval },
+    canary: null,
+  };
+}
+
 async function buildHumanEvalPin(): Promise<ModelDatasetPin> {
   const humanEval = await fetchHumanEval();
   const seedRef: SeedRef = {
@@ -1197,6 +1313,7 @@ async function buildModelPins(): Promise<{
         canary: null,
       },
       humanEvalPin,
+      await buildIfEvalPin(),
     ],
     assets: [
       {
@@ -1714,19 +1831,25 @@ async function main(): Promise<void> {
   if (MODEL_SCOPE !== undefined) {
     // Scoped re-freeze: one model benchmark, everything else preserved as-is
     // (task pins, the other model pins and assets, agentic image status).
-    if (MODEL_SCOPE !== "human_eval") {
+    if (MODEL_SCOPE !== "human_eval" && MODEL_SCOPE !== "ifeval") {
       throw new Error(
-        `--model-benchmark ${MODEL_SCOPE}: only human_eval has a scoped freeze (gpqa_diamond and mmlu_pro are fetched from the HF mirror — re-run --model-only where it is reachable)`,
+        `--model-benchmark ${MODEL_SCOPE}: only human_eval and ifeval have scoped freezes (gpqa_diamond and mmlu_pro are fetched from the HF mirror — re-run --model-only where it is reachable)`,
       );
     }
     const existing = loadPins();
-    console.log(
-      `→ HumanEval (${HUMAN_EVAL_REPO} @ ${HUMAN_EVAL_SHA.slice(0, 12)}, vendored — MIT)`,
-    );
-    const humanEvalPin = await buildHumanEvalPin();
+    let scopedPin: ModelDatasetPin;
+    if (MODEL_SCOPE === "ifeval") {
+      console.log(`→ IFEval (${IFEVAL_REPO} @ ${IFEVAL_SHA.slice(0, 12)}, vendored — Apache-2.0)`);
+      scopedPin = await buildIfEvalPin();
+    } else {
+      console.log(
+        `→ HumanEval (${HUMAN_EVAL_REPO} @ ${HUMAN_EVAL_SHA.slice(0, 12)}, vendored — MIT)`,
+      );
+      scopedPin = await buildHumanEvalPin();
+    }
     const modelDatasets = [
-      ...existing.model_datasets.filter((pin) => pin.benchmark !== "human_eval"),
-      humanEvalPin,
+      ...existing.model_datasets.filter((pin) => pin.benchmark !== MODEL_SCOPE),
+      scopedPin,
     ];
     const pinsFile: DatasetPins = {
       format_version: existing.format_version,
@@ -1740,7 +1863,7 @@ async function main(): Promise<void> {
     };
     writeFileSync(join(DATASETS_DIR, "pins.json"), `${JSON.stringify(pinsFile, null, 2)}\n`);
     console.log(
-      `\n✓ re-froze ${MODEL_SCOPE} (${humanEvalPin.instances} instances); ${modelDatasets.length} model dataset pins, ${existing.datasets.length} task pins preserved`,
+      `\n✓ re-froze ${MODEL_SCOPE} (${scopedPin.instances} instances); ${modelDatasets.length} model dataset pins, ${existing.datasets.length} task pins preserved`,
     );
     return;
   }

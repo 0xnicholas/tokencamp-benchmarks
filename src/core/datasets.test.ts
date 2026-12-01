@@ -380,9 +380,9 @@ describe("frozen model dataset (CI gate)", () => {
     expect(humanEval[163]!.id).toBe("human_eval-163");
   });
 
-  test("pins record both model datasets, their licences and contamination", () => {
+  test("pins record every model dataset, their licences and contamination", () => {
     const pins = loadPins(ROOT);
-    expect(pins.model_datasets).toHaveLength(3);
+    expect(pins.model_datasets).toHaveLength(4);
     const gpqaPin = pins.model_datasets.find((pin) => pin.benchmark === "gpqa_diamond")!;
     const mmluPin = pins.model_datasets.find((pin) => pin.benchmark === "mmlu_pro")!;
     // GPQA's upstream is gated: fetched, never committed.
@@ -407,6 +407,13 @@ describe("frozen model dataset (CI gate)", () => {
     expect(humanEvalPin.license).toBe("MIT");
     expect(humanEvalPin.contamination.disclosed).toBe(true);
     expect(humanEvalPin.source.revision).toBe("b9453e8f1865df0a0057a1383767caa400acfbcf");
+    // IFEval is vendored (Apache-2.0, ticket #30): prompts + frozen kwargs only.
+    const ifEvalPin = pins.model_datasets.find((pin) => pin.benchmark === "ifeval")!;
+    expect(ifEvalPin.vendored).toBe(true);
+    expect(ifEvalPin.instances).toBe(541);
+    expect(ifEvalPin.license).toBe("Apache-2.0");
+    expect(ifEvalPin.contamination.disclosed).toBe(true);
+    expect(ifEvalPin.source.revision).toBe("e6890f85757dd84e27ca6df2dd30651dafad28e0");
   });
 
   test("the model schema parses and names every model benchmark", () => {

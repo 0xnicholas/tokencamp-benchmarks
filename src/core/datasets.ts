@@ -210,7 +210,7 @@ export type TaskInstance =
  */
 export const MODEL_DIR = "model";
 
-export const MODEL_BENCHMARKS = ["gpqa_diamond", "mmlu_pro", "human_eval"] as const;
+export const MODEL_BENCHMARKS = ["gpqa_diamond", "mmlu_pro", "human_eval", "ifeval"] as const;
 
 export type ModelBenchmarkId = (typeof MODEL_BENCHMARKS)[number];
 
@@ -259,6 +259,21 @@ export interface HumanEvalTarget {
   readonly check_body: string;
 }
 
+/** IFEval: the upstream prompt, verbatim. */
+export interface IfEvalInput {
+  readonly prompt: string;
+}
+
+/**
+ * IFEval's grading material: the instruction ids to check and their frozen
+ * kwargs (shape-validated here; the ids are validated against the ported
+ * registry at load by the benchmark module, which owns the canonical list).
+ */
+export interface IfEvalTarget {
+  readonly instruction_id_list: readonly string[];
+  readonly kwargs: readonly Readonly<Record<string, string | number | readonly string[] | null>>[];
+}
+
 interface ModelInstanceEnvelope<TBenchmark extends ModelBenchmarkId, TInput, TTarget> {
   readonly id: string;
   readonly benchmark: TBenchmark;
@@ -275,7 +290,8 @@ export type HumanEvalInstance = ModelInstanceEnvelope<
   HumanEvalInput,
   HumanEvalTarget
 >;
-export type ModelInstance = GpqaInstance | MmluProInstance | HumanEvalInstance;
+export type IfEvalInstance = ModelInstanceEnvelope<"ifeval", IfEvalInput, IfEvalTarget>;
+export type ModelInstance = GpqaInstance | MmluProInstance | HumanEvalInstance | IfEvalInstance;
 
 /** One 5-shot CoT example from the MMLU-Pro validation split (per category). */
 export interface MmluProFewShotExample {
@@ -654,6 +670,50 @@ export function validateModelInstance(value: unknown): string[] {
       !(input["prompt"] as string).includes(target["entry_point"] as string)
     ) {
       errors.push("target.entry_point: expected to appear in the prompt (the canonical def)");
+    }
+    return errors;
+  }
+
+  if (benchmark === "ifeval") {
+    if (!nonEmptyString(input["prompt"])) {
+      errors.push("input.prompt: expected the upstream prompt text");
+    }
+    const instructionIds = target["instruction_id_list"];
+    if (!Array.isArray(instructionIds) || instructionIds.length === 0) {
+      errors.push("target.instruction_id_list: expected a non-empty list of instruction ids");
+    } else {
+      instructionIds.forEach((id: unknown, index: number) => {
+        if (!nonEmptyString(id))
+          errors.push(`target.instruction_id_list[${index}]: expected a non-empty string`);
+      });
+    }
+    const kwargs = target["kwargs"];
+    if (!Array.isArray(kwargs)) {
+      errors.push("target.kwargs: expected a list of kwarg objects");
+    } else {
+      if (Array.isArray(instructionIds) && kwargs.length !== (instructionIds as unknown[]).length) {
+        errors.push(
+          `target.kwargs: expected one kwarg object per instruction (${(instructionIds as unknown[]).length}), got ${kwargs.length}`,
+        );
+      }
+      kwargs.forEach((kw: unknown, index: number) => {
+        if (!isRecord(kw)) {
+          errors.push(`target.kwargs[${index}]: expected an object`);
+          return;
+        }
+        for (const [key, value] of Object.entries(kw)) {
+          const legal =
+            typeof value === "string" ||
+            typeof value === "number" ||
+            value === null ||
+            (Array.isArray(value) && value.every((item) => typeof item === "string"));
+          if (!legal) {
+            errors.push(
+              `target.kwargs[${index}].${key}: expected a string, integer, list of strings, or null`,
+            );
+          }
+        }
+      });
     }
     return errors;
   }

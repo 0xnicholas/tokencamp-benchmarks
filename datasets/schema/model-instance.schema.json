@@ -12,7 +12,7 @@
       "minLength": 1,
       "description": "Stable, unique within the file: <benchmark>-<upstream index>."
     },
-    "benchmark": { "enum": ["gpqa_diamond", "mmlu_pro", "human_eval"] },
+    "benchmark": { "enum": ["gpqa_diamond", "mmlu_pro", "human_eval", "ifeval"] },
     "seed": { "$ref": "#/$defs/seed" },
     "input": { "type": "object" },
     "target": {
@@ -141,6 +141,44 @@
                 "type": "string",
                 "minLength": 1,
                 "description": "The check function's body, dedented one level, blanks dropped — exec'd as one program per attempt behind `def check(candidate):` + `check(<entry_point>)`."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "benchmark": { "const": "ifeval" } } },
+      "then": {
+        "properties": {
+          "input": {
+            "type": "object",
+            "required": ["prompt"],
+            "additionalProperties": false,
+            "properties": {
+              "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The upstream prompt, verbatim."
+              }
+            }
+          },
+          "target": {
+            "type": "object",
+            "required": ["instruction_id_list", "kwargs"],
+            "additionalProperties": false,
+            "properties": {
+              "instruction_id_list": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 },
+                "description": "The instruction ids to check; validated against the ported registry at load."
+              },
+              "kwargs": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "object" },
+                "description": "One kwarg object per instruction id, in the same order. Values are strings, integers, lists of strings, or null."
               }
             }
           }

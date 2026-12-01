@@ -9,3 +9,5 @@ export const MMLU_PRO_DATASET = "datasets/model/mmlu_pro/instances.jsonl";
 export const MMLU_PRO_FEW_SHOT = "datasets/model/mmlu_pro/few-shot.json";
 /** HumanEval is MIT and its upstream invites reuse, so the freeze is vendored. */
 export const HUMAN_EVAL_DATASET = "datasets/model/human_eval/instances.jsonl";
+/** IFEval is Apache-2.0 and the freeze carries only prompts + instruction ids, so it is vendored. */
+export const IFEVAL_DATASET = "datasets/model/ifeval/instances.jsonl";
