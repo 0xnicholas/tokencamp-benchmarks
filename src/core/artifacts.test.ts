@@ -182,6 +182,16 @@ describe("RunArtifactStore.appendAttempt", () => {
     const row = store.appendAttempt(attemptRow());
     expect(row.difficultyTier).toBe("medium");
   });
+
+  test("stratum comes from the instanceStrata map (corpus Q&A's answer-type slice) and lands in results.jsonl", async () => {
+    const { store, dir } = await makeStore({ instanceStrata: new Map([["inst", "date"]]) });
+    const row = store.appendAttempt(attemptRow());
+    expect(row.stratum).toBe("date");
+    const line = JSON.parse(
+      (await readFile(path.join(dir, "run-1", "results.jsonl"), "utf8")).trim(),
+    );
+    expect(line.stratum).toBe("date");
+  });
 });
 
 describe("RunArtifactStore.appendVerification", () => {

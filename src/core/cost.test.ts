@@ -125,6 +125,17 @@ describe("enrichAttemptRow — ADR-0006 cost semantics", () => {
     expect(row.difficultyTier).toBeNull();
   });
 
+  test("stratum rides its own seam — a corpus Q&A row's answer-type slice, null when absent", () => {
+    const record = attemptRow({ instanceId: "drop-a" });
+    const withStratum = enrichAttemptRow(record, {
+      priceTable: table,
+      instanceStrata: new Map([["drop-a", "span"]]),
+    });
+    expect(withStratum.stratum).toBe("span");
+    const without = enrichAttemptRow(record, { priceTable: table });
+    expect(without.stratum).toBeNull();
+  });
+
   test("per-call settledCost rides the artifact row's rawCalls", () => {
     const row = enrichAttemptRow(
       attemptRow({ rawCalls: [rawCall({ settledGeneration: { cost_usd: 1.45 } })] }),

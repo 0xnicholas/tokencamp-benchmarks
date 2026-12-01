@@ -1,6 +1,7 @@
 import { AttemptLedger, attemptScopeKey } from "../attempts";
 import {
   AbortRunError,
+  ContentFilteredError,
   ContextOverflowError,
   ResolverConfigError,
   TransportFailedError,
@@ -23,6 +24,18 @@ const ZERO_USAGE: Usage = {
   cacheWriteInputTokens: 0,
   reasoningTokens: 0,
 };
+
+/**
+ * Upstream content-filter signatures on HTTP 400 bodies (the gateway passes
+ * the provider's moderation message through under the generic
+ * `invalid_request` code, so the message is the only signal). Deliberately
+ * conservative: an unknown 400 stays systemic and aborts the run loudly, so
+ * a real prompt-shape bug is never silently eaten by this pattern. Members:
+ * zhipu 不安全/敏感内容 (observed live 2026-12-01); the OpenAI-style
+ * `content_policy_violation` code; generic English filter wording.
+ */
+const CONTENT_FILTERED_PATTERN =
+  /敏感内容|内容审核|违规内容|不安全|content_policy_violation|content_filter|content filter|content moderat/i;
 
 const DEFAULTS = {
   maxAttempts: 3,
@@ -339,6 +352,35 @@ export class TokencampResolver implements GenerationResolver {
             call.epoch,
           );
         }
+        // An upstream content-filter refusal is terminal for the *instance*,
+        // not for the run: the provider passes its moderation message through
+        // under the generic `invalid_request` code (observed live, zhipu,
+        // calibration #26), so the signature is the message. No retry —
+        // retrying cannot pass the filter — and no run abort: one refused
+        // instance must not cost the run its remaining instances. Unknown
+        // 400s fall through to the systemic branch and still abort loudly.
+        if (response.status === 400 && CONTENT_FILTERED_PATTERN.test(detail)) {
+          this.#recordTry(
+            call,
+            {
+              traceId,
+              status: "content-filtered",
+              generationId: null,
+              usage: ZERO_USAGE,
+              latencyMs: performance.now() - startedAt,
+              cfRay: headerOr(response.headers, "cf-ray"),
+              xRequestId: headerOr(response.headers, "x-request-id"),
+              settledGeneration: null,
+              error: httpError,
+            },
+            null,
+          );
+          throw new ContentFilteredError(
+            `tokencamp returned HTTP 400 content-filter refusal for ${call.instanceId} epoch ${call.epoch}: ${snippet}`,
+            call.instanceId,
+            call.epoch,
+          );
+        }
         if (classification === "systemic") {
           this.#recordTry(
             call,
@@ -378,7 +420,11 @@ export class TokencampResolver implements GenerationResolver {
         );
         lastError = `HTTP ${response.status}`;
       } catch (error) {
-        if (error instanceof AbortRunError || error instanceof ContextOverflowError) {
+        if (
+          error instanceof AbortRunError ||
+          error instanceof ContextOverflowError ||
+          error instanceof ContentFilteredError
+        ) {
           throw error;
         }
         this.#recordTry(

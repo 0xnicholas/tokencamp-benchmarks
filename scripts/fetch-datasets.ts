@@ -25,6 +25,13 @@ import {
   type SeedRef,
   type TaskInstance,
 } from "../src/core/datasets";
+import {
+  applyDifficultyToInstancesText,
+  baselineRatesFromVerifications,
+  difficultyRecord,
+  type DifficultyRecord,
+  type DifficultyTier,
+} from "../src/core/difficulty";
 import { seededPermutation } from "../src/benchmarks/model/mcq/shuffle";
 import { SYNTHETIC_PER_TEMPLATE, generateSyntheticInstances } from "./seeds/synthetic-extraction";
 
@@ -46,12 +53,27 @@ const DATASETS_DIR = "datasets";
 const GENERATED_AT = new Date().toISOString();
 
 const args = new Set(process.argv.slice(2));
+const argv = process.argv.slice(2);
 const REFRESH = args.has("--refresh");
 const PIN_DIGESTS = args.has("--pin-digests");
 /** Re-derive only the model layer and merge into the existing pins (no task re-freeze). */
 const MODEL_ONLY = args.has("--model-only");
+/** Fill mode: `--difficulty <run-id>` reads a Calibration Run's verifications (ticket #26). */
+const DIFFICULTY_RUN_ID = valueFlag("--difficulty");
+const DIFFICULTY_RUNS_DIR_DEFAULT = ".cache/runs";
 const REGISTRY = process.env["SWEBENCH_REGISTRY"] ?? "https://registry-1.docker.io";
 const TOKEN = process.env["GITHUB_TOKEN"] ?? process.env["GH_TOKEN"] ?? null;
+
+/** Reads `--flag value` (the freeze's other flags are boolean; these two carry values). */
+function valueFlag(name: string): string | undefined {
+  const index = argv.indexOf(name);
+  if (index === -1) return undefined;
+  const value = argv[index + 1];
+  if (value === undefined || value.startsWith("--")) {
+    throw new Error(`${name} requires a value`);
+  }
+  return value;
+}
 
 // ---------------------------------------------------------------- transport
 
@@ -1251,7 +1273,180 @@ async function buildTaskPins(): Promise<{
  * `--model-only` skips the task derivation and keeps the existing task pins, so
  * adding a model benchmark does not re-download every task seed.
  */
+// ---------------------------------------------------------------- difficulty fill (ticket #26)
+
+/**
+ * Benchmark id → the frozen dataset files whose instances the benchmark
+ * loads. Difficulty is derived per Task Type from that type's Calibration Run
+ * (ADR-0003), so a run fills exactly its own benchmark's files. The agentic
+ * pair shares instance ids (the first-report 50 are a subset of the full 300):
+ * the single-shot form covers all 300 and fills both; the loop form covers
+ * only its 50, and instances a run never touched stay as they are (null stays
+ * null — ADR-0003: difficulty ships null until calibrated).
+ */
+const BENCHMARK_DATASET_FILES: Record<string, readonly string[]> = {
+  code_generation_mbpp: ["datasets/code_generation/mbpp-test/instances.jsonl"],
+  corpus_qa: ["datasets/corpus_qa/drop-dev-stratified/instances.jsonl"],
+  structured_extraction: [
+    "datasets/structured_extraction/extractbench-short-exact/instances.jsonl",
+    "datasets/structured_extraction/synthetic-v1/instances.jsonl",
+  ],
+  agentic_repo_task_single_shot: [
+    "datasets/agentic_repo_task/swebench-lite/instances.jsonl",
+    "datasets/agentic_repo_task/swebench-lite-first-report/instances.jsonl",
+  ],
+  agentic_repo_task: [
+    "datasets/agentic_repo_task/swebench-lite/instances.jsonl",
+    "datasets/agentic_repo_task/swebench-lite-first-report/instances.jsonl",
+  ],
+};
+
+interface CalibrationManifest {
+  readonly runId: string;
+  readonly updatedAt: string;
+  readonly configSnapshot: {
+    readonly benchmarkId: string;
+    readonly model: string;
+    readonly params: { readonly epochs: number };
+  };
+}
+
+interface StoredCalibrationVerification {
+  readonly instanceId: string;
+  readonly verification: { readonly gate: boolean } | null;
+}
+
+/**
+ * Fill mode (`--difficulty <run-id>`): reads one Calibration Run's artifacts,
+ * derives each instance's Baseline Pass Rate (gate-passing attempts ÷ attempts
+ * per instance), tiers it per ADR-0003, and rewrites the frozen dataset files
+ * in place — instances byte-identical outside `difficulty` — then re-pins the
+ * touched files' sha256 in pins.json with the calibration's provenance.
+ */
+function fillDifficulty(runId: string, runsDir: string): void {
+  const runDir = join(runsDir, runId);
+  const manifestPath = join(runDir, "manifest.json");
+  if (!existsSync(manifestPath)) {
+    throw new Error(
+      `no run "${runId}" under ${runsDir} — pass --runs-dir if the calibration artifacts live elsewhere`,
+    );
+  }
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as CalibrationManifest;
+  const { benchmarkId } = manifest.configSnapshot;
+  const files = BENCHMARK_DATASET_FILES[benchmarkId];
+  if (files === undefined) {
+    throw new Error(
+      `run ${runId} ran benchmark "${benchmarkId}", which has no Task Dataset files — difficulty is a task-layer attribute (model instances carry none)`,
+    );
+  }
+  const attemptsPerInstance = manifest.configSnapshot.params.epochs;
+  if (!Number.isInteger(attemptsPerInstance) || attemptsPerInstance < 1) {
+    throw new Error(`run ${runId} has no attempts-per-instance in its manifest params`);
+  }
+
+  const verificationsPath = join(runDir, "verifications.jsonl");
+  if (!existsSync(verificationsPath)) {
+    throw new Error(`run ${runId} has no verifications.jsonl — nothing to derive rates from`);
+  }
+  const attempts = readFileSync(verificationsPath, "utf8")
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => {
+      const row = JSON.parse(line) as StoredCalibrationVerification;
+      return { instanceId: row.instanceId, gate: row.verification?.gate ?? null };
+    });
+  const rates = baselineRatesFromVerifications(attempts, attemptsPerInstance);
+  const calibratedAt = manifest.updatedAt;
+  const records = new Map<string, DifficultyRecord>();
+  const tierCounts: Record<DifficultyTier, number> = { easy: 0, medium: 0, hard: 0 };
+  for (const [instanceId, rate] of rates) {
+    const record = difficultyRecord(rate, calibratedAt);
+    records.set(instanceId, record);
+    tierCounts[record.tier]++;
+  }
+
+  // Fill the files; a run instance missing from every file is config drift and
+  // refuses before anything is written.
+  const coveredIds = new Set(rates.keys());
+  const seenIds = new Set<string>();
+  const touched: { path: string; text: string; filled: number; unfilled: number }[] = [];
+  for (const file of files) {
+    if (!existsSync(file)) {
+      throw new Error(`${file} is missing — the frozen dataset must be on disk to fill`);
+    }
+    const original = readFileSync(file, "utf8");
+    for (const line of original.split("\n")) {
+      if (line.length === 0) continue;
+      const { id } = JSON.parse(line) as { id: string };
+      if (seenIds.has(id)) {
+        throw new Error(`${file}: duplicate instance id ${id} across the benchmark's files`);
+      }
+      seenIds.add(id);
+    }
+    const { text, changedCount } = applyDifficultyToInstancesText(original, records);
+    touched.push({ path: file, text, filled: changedCount, unfilled: seenIds.size - changedCount });
+  }
+  const drift = [...coveredIds].filter((id) => !seenIds.has(id));
+  if (drift.length > 0) {
+    throw new Error(
+      `run ${runId} verified instance(s) no dataset file of "${benchmarkId}" contains (first: ${drift[0]}) — config drift, refusing the fill`,
+    );
+  }
+
+  for (const entry of touched) {
+    if (entry.filled === 0) continue;
+    writeFileSync(entry.path, entry.text);
+  }
+
+  // Re-pin: the touched files' sha256 moves with their bytes; the calibration
+  // provenance records which run derived the tiers (ADR-0003).
+  const pinsPath = join(DATASETS_DIR, "pins.json");
+  type MutableDatasetPin = {
+    -readonly [K in keyof DatasetPin]: DatasetPin[K];
+  } & { difficulty_calibration?: unknown };
+  const pins = JSON.parse(readFileSync(pinsPath, "utf8")) as Omit<DatasetPins, "datasets"> & {
+    datasets: MutableDatasetPin[];
+  };
+  for (const entry of pins.datasets) {
+    const change = touched.find((t) => t.path === entry.path && t.filled > 0);
+    if (change === undefined) continue;
+    entry.sha256 = sha256Hex(change.text);
+    entry.difficulty_calibration = {
+      run_id: runId,
+      calibrated_at: calibratedAt,
+      model: manifest.configSnapshot.model,
+      attempts_per_instance: attemptsPerInstance,
+    };
+  }
+  writeFileSync(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
+
+  let spend = "(no summary.json — spend not reported)";
+  const summaryPath = join(runDir, "summary.json");
+  if (existsSync(summaryPath)) {
+    const summary = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+      money?: { totalSpendUsd?: number };
+    };
+    if (typeof summary.money?.totalSpendUsd === "number") {
+      spend = `$${summary.money.totalSpendUsd.toFixed(6)} settled`;
+    }
+  }
+  const tiers = `${tierCounts.hard} hard / ${tierCounts.medium} medium / ${tierCounts.easy} easy`;
+  const unfilled = touched.reduce((sum, t) => sum + t.unfilled, 0);
+  console.log(
+    `✓ ${benchmarkId}: filled ${coveredIds.size} instance(s) from ${runId} — ${tiers}` +
+      (unfilled > 0 ? `; ${unfilled} instance(s) the run never touched stay unfilled` : "") +
+      `\n  spend: ${spend}\n  calibrated_at: ${calibratedAt} (${attemptsPerInstance} attempts/instance, ${manifest.configSnapshot.model})`,
+  );
+  for (const entry of touched) {
+    console.log(`  ${entry.filled > 0 ? "✓" : "·"} ${entry.path}: ${entry.filled} filled`);
+  }
+}
+
 async function main(): Promise<void> {
+  if (DIFFICULTY_RUN_ID !== undefined) {
+    fillDifficulty(DIFFICULTY_RUN_ID, valueFlag("--runs-dir") ?? DIFFICULTY_RUNS_DIR_DEFAULT);
+    return;
+  }
   mkdirSync(CACHE_DIR, { recursive: true });
 
   const model = await buildModelPins();

@@ -106,6 +106,7 @@ function attemptRow(
     sandboxSpec: base.toolWallClockMs === 0 ? null : SANDBOX_SPEC,
     stopReason: base.stopReason,
     difficultyTier: null,
+    stratum: null,
     verification: base.verification,
   };
 }

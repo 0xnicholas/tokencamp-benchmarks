@@ -29,7 +29,12 @@
  */
 
 import path from "node:path";
-import { loadInstanceFile, type CorpusQaInstance, type TaskInstance } from "../../core/datasets";
+import {
+  instanceTiersOf,
+  loadInstanceFile,
+  type CorpusQaInstance,
+  type TaskInstance,
+} from "../../core/datasets";
 import { runVerifier } from "../../core/verifiers";
 import { fillAll } from "../../core/template";
 import { registerBenchmark } from "../../core/registry";
@@ -102,6 +107,7 @@ export function answerTypeStrataOf(
 export function createCorpusQaBenchmark(options: CorpusQaBenchmarkOptions = {}): Benchmark & {
   readonly taskConfiguration: CorpusQaTaskConfiguration;
   readonly instanceTiers: () => Promise<ReadonlyMap<string, string>>;
+  readonly instanceStrata: () => Promise<ReadonlyMap<string, string>>;
 } {
   const file = path.join(
     options.datasetRoot ?? "datasets",
@@ -124,7 +130,13 @@ export function createCorpusQaBenchmark(options: CorpusQaBenchmarkOptions = {}):
     },
     taskConfiguration,
     loadInstances: loadAll,
-    instanceTiers: async () => answerTypeStrataOf(await loadAll()),
+    // The tier seam is Difficulty's again (ADR-0003 amendment, ticket #26):
+    // instanceTiersOf reads the frozen difficulty records — empty until the
+    // Calibration Run fills them, exactly the pre-calibration shape.
+    instanceTiers: async () => instanceTiersOf(await loadAll()),
+    // The stratum keeps its own additive seam: corpus Q&A's per-row reporting
+    // slice (ticket #25's decision), a stratification attribute, not a tier.
+    instanceStrata: async () => answerTypeStrataOf(await loadAll()),
     runInstance: async (
       instance: BenchmarkInstance,
       ctx: InstanceContext,

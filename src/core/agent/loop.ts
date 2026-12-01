@@ -20,7 +20,12 @@
  * is billed — never special-cased, never a crash (ADR-0007).
  */
 
-import { AbortRunError, ContextOverflowError, TransportFailedError } from "../errors";
+import {
+  AbortRunError,
+  ContentFilteredError,
+  ContextOverflowError,
+  TransportFailedError,
+} from "../errors";
 import type {
   AttemptStatus,
   AttemptStopReason,
@@ -318,6 +323,13 @@ export async function driveAgentLoop(input: AgentLoopInput): Promise<AgentLoopRe
       // so this is the epoch's outcome, not a run failure: close with the patch
       // from whatever work happened and let verification grade it.
       stopReason = "context-limit";
+      return await close();
+    }
+    if (error instanceof ContentFilteredError) {
+      // An upstream content-filter refusal is instance-specific moderation of
+      // this input (calibration #26): the epoch concludes on whatever work
+      // happened, disclosed by the stopReason, and the run continues.
+      stopReason = "content-filtered";
       return await close();
     }
     if (error instanceof TransportFailedError) {

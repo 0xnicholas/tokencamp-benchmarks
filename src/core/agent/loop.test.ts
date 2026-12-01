@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { AbortRunError, ContextOverflowError, TransportFailedError } from "../errors";
+import {
+  AbortRunError,
+  ContentFilteredError,
+  ContextOverflowError,
+  TransportFailedError,
+} from "../errors";
 import { AttemptLedger } from "../attempts";
 import type {
   AttemptRecord,
@@ -659,6 +664,48 @@ describe("driveAgentLoop — the fixed loop (ADR-0007)", () => {
     expect(rows[0]!.stopReason).toBe("context-limit");
     // The overflowed call failed and was not billed; the earlier turns were.
     expect(rows[0]!.rawCalls.map((call) => call.status)).toEqual(["ok", "context-limit"]);
+  });
+
+  test("a content-filtered call ends the epoch as a disclosed outcome, never the run", async () => {
+    // Calibration #26 discovered upstream moderation refusals (zhipu 400
+    // 敏感内容): instance-specific, so the epoch concludes on whatever work
+    // happened and the run continues — same shape as the overflow above.
+    const rows: AttemptRecord[] = [];
+    const ledger = new AttemptLedger({ onAttempt: (record) => rows.push(record) });
+    const resolver = new FakeResolver(ledger, [
+      { toolCalls: [{ id: "c1", name: "list_files", arguments: "{}" }], usage: USAGE_A },
+      { content: "unused" },
+    ]);
+    resolver.failOnTurn(
+      2,
+      new ContentFilteredError("HTTP 400: 敏感内容 refusal", "inst-1", 1),
+      "content-filtered",
+    );
+    const result = await driveAgentLoop({
+      runId: "run-1",
+      benchmarkId: "agentic_repo_task",
+      instanceId: "inst-1",
+      epoch: 1,
+      model: "fake/model",
+      temperature: 0,
+      resolver,
+      sandbox: fakeSandbox(),
+      signal: new AbortController().signal,
+      tools: AGENTIC_TOOL_DEFINITIONS,
+      budgets: DEFAULT_AGENT_LOOP_BUDGETS,
+      sandboxSpec: "docker:4cpu:16gb",
+      extractOutput: async () => "PATCH-BYTES",
+      messages: initialMessages(),
+    });
+
+    expect(result.stopReason).toBe("content-filtered");
+    expect(result.attemptStatus).toBe("ok");
+    expect(result.output).toBe("PATCH-BYTES");
+    expect(result.usage).toEqual(USAGE_A);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("ok");
+    expect(rows[0]!.stopReason).toBe("content-filtered");
+    expect(rows[0]!.rawCalls.map((call) => call.status)).toEqual(["ok", "content-filtered"]);
   });
 
   test("a model that stops immediately still produces its row — measured, never special-cased", async () => {

@@ -381,6 +381,8 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
   let store: RunArtifactStore | null = null;
   const instanceTiers =
     benchmark.instanceTiers !== undefined ? await benchmark.instanceTiers() : undefined;
+  const instanceStrata =
+    benchmark.instanceStrata !== undefined ? await benchmark.instanceStrata() : undefined;
   if (args.artifactDir !== undefined) {
     try {
       store = await RunArtifactStore.init({
@@ -402,6 +404,7 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
         },
         priceTable,
         ...(instanceTiers !== undefined ? { instanceTiers } : {}),
+        ...(instanceStrata !== undefined ? { instanceStrata } : {}),
       });
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
@@ -423,6 +426,7 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
           priceTable,
           budget,
           ...(instanceTiers !== undefined ? { instanceTiers } : {}),
+          ...(instanceStrata !== undefined ? { instanceStrata } : {}),
         },
         record,
       );

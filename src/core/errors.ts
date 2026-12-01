@@ -51,3 +51,30 @@ export class ContextOverflowError extends Error {
     this.epoch = epoch;
   }
 }
+
+/**
+ * The upstream provider's content filter refused the request (discovered live
+ * 2026-12-01 in the calibration run #26: zhipu answers HTTP 400 through the
+ * gateway with its moderation message under the generic `invalid_request`
+ * code).
+ *
+ * Not retryable — retrying cannot pass the filter — and not a run-level
+ * failure either: the refusal is instance-specific moderation of *this*
+ * input, so one refused instance must not cost the run its remaining
+ * instances, the same structural reason a context overflow is an instance
+ * outcome. The runner records the instance's outcome (verified as a gate
+ * fail, which is exactly what "the Calibration Configuration cannot serve
+ * this instance" means for difficulty); unknown 400s stay systemic and still
+ * abort loudly.
+ */
+export class ContentFilteredError extends Error {
+  readonly instanceId: string;
+  readonly epoch: number;
+
+  constructor(message: string, instanceId: string, epoch: number) {
+    super(message);
+    this.name = "ContentFilteredError";
+    this.instanceId = instanceId;
+    this.epoch = epoch;
+  }
+}

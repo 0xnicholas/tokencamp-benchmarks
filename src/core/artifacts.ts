@@ -49,6 +49,8 @@ export interface RunArtifactStoreOptions {
   readonly priceTable: PriceTable;
   /** Instance id → difficulty tier from the frozen dataset (ADR-0003). */
   readonly instanceTiers?: ReadonlyMap<string, string>;
+  /** Instance id → the benchmark's per-row reporting slice (corpus Q&A Stratum). */
+  readonly instanceStrata?: ReadonlyMap<string, string>;
   readonly overhead?: HarnessOverhead;
 }
 
@@ -239,6 +241,7 @@ export class RunArtifactStore {
     const row = enrichAttemptRow(record, {
       priceTable: this.#options.priceTable,
       instanceTiers: this.#options.instanceTiers,
+      instanceStrata: this.#options.instanceStrata,
     });
     this.#rows.push(row);
     this.#completed.add(attemptScopeKey(row.instanceId, row.epoch));
@@ -366,6 +369,7 @@ export interface AttemptStreamOptions {
   readonly priceTable: PriceTable;
   readonly budget?: SpendRecorder | null;
   readonly instanceTiers?: ReadonlyMap<string, string>;
+  readonly instanceStrata?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -387,6 +391,7 @@ export function recordAttempt(
       : enrichAttemptRow(record, {
           priceTable: options.priceTable,
           instanceTiers: options.instanceTiers,
+          instanceStrata: options.instanceStrata,
         });
   options.budget?.record(row.cost.headlineUsd);
   return row;

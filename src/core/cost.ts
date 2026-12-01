@@ -134,6 +134,8 @@ export interface EnrichOptions {
   readonly priceTable: PriceTable;
   /** Instance id → difficulty tier from the frozen dataset (ADR-0003); missing instances stay null. */
   readonly instanceTiers?: ReadonlyMap<string, string>;
+  /** Instance id → the benchmark's per-row reporting slice (corpus Q&A Stratum); missing stays null. */
+  readonly instanceStrata?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -193,6 +195,7 @@ export function enrichAttemptRow(
       toolCostUsd,
     },
     difficultyTier: options.instanceTiers?.get(record.instanceId) ?? null,
+    stratum: options.instanceStrata?.get(record.instanceId) ?? null,
     verification: null,
   };
 }

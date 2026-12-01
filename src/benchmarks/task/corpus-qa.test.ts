@@ -402,16 +402,18 @@ describe("corpus_qa — the verification seam", () => {
   });
 });
 
-describe("corpus_qa — the answer_types strata reach the row", () => {
-  test("instanceTiers maps every instance id to its answer_types stratum", async () => {
-    // The frozen sample stratifies DROP by answer type, and calibration has
-    // not filled difficulty yet (every row is difficulty: null) — so the
-    // stratum, not instanceTiersOf's empty difficulty map, is the reporting
-    // slice this benchmark exposes on the tier seam (ticket #25).
+describe("corpus_qa — the stratum moves to its own seam when difficulty fills", () => {
+  test("instanceTiers carries difficulty again (empty pre-calibration); instanceStrata carries the answer_types slice", async () => {
+    // The frozen sample stratifies DROP by answer type. Pre-calibration the
+    // stratum rode the tier seam (ticket #25); calibration (#26) fills
+    // difficulty and the ADR-0003 amendment moves the seam back to it — the
+    // stratum keeps its own additive seam so the reporting slice survives.
     const benchmark = createCorpusQaBenchmark();
     const instances = (await benchmark.loadInstances()) as CorpusQaInstance[];
-    expect(instanceTiersOf(instances).size).toBe(0); // pre-calibration: no difficulty
-    const strata = await benchmark.instanceTiers!();
+    expect(instanceTiersOf(instances).size).toBe(0); // pre-calibration: no difficulty yet
+    const tiers = await benchmark.instanceTiers!();
+    expect(tiers.size).toBe(0); // the tier seam is difficulty's again
+    const strata = await benchmark.instanceStrata!();
     expect(strata.size).toBe(300);
     const counts = new Map<string, number>();
     for (const stratum of strata.values()) {
@@ -441,15 +443,15 @@ describe("corpus_qa — the answer_types strata reach the row", () => {
       path.join(datasetRoot, "corpus_qa/multi-type/instances.jsonl"),
       `${JSON.stringify(multi)}\n`,
     );
-    const strata = await benchmark.instanceTiers!();
+    const strata = await benchmark.instanceStrata!();
     expect(strata.get("drop-dev-multi")).toBe("span+number");
   });
 
-  test("the stratum lands on the artifact row's difficultyTier through the standard enrich path", async () => {
-    // The same seam the CLI wires (instanceTiers → recordAttempt → row), so
-    // summary's byDifficultyTier grouping reports corpus Q&A per stratum.
+  test("the stratum lands on the artifact row's stratum field through the standard enrich path", async () => {
+    // The same seam the CLI wires (instanceStrata → recordAttempt → row): the
+    // row carries the slice without displacing Difficulty from difficultyTier.
     const benchmark = createCorpusQaBenchmark({ datasetRoot });
-    const strata = await benchmark.instanceTiers!();
+    const strata = await benchmark.instanceStrata!();
     const instanceId = "drop-dev-003b0822-3079-4352-92cd-d7c8582472d5";
     expect(strata.get(instanceId)).toBe("number");
     const record: AttemptRecord = {
@@ -483,8 +485,9 @@ describe("corpus_qa — the answer_types strata reach the row", () => {
       sandboxSpec: null,
       stopReason: null,
     };
-    const row = enrichAttemptRow(record, { priceTable, instanceTiers: strata });
-    expect(row.difficultyTier).toBe("number");
+    const row = enrichAttemptRow(record, { priceTable, instanceStrata: strata });
+    expect(row.stratum).toBe("number");
+    expect(row.difficultyTier).toBeNull(); // difficulty is its own field again
   });
 });
 

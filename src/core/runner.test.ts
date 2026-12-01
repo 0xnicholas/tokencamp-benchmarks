@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { AbortRunError, ContextOverflowError, TransportFailedError } from "./errors";
+import {
+  AbortRunError,
+  ContentFilteredError,
+  ContextOverflowError,
+  TransportFailedError,
+} from "./errors";
 import { RunBudget } from "./budget";
 import { runBenchmark } from "./runner";
 import type {
@@ -12,7 +17,7 @@ import type {
 
 function makeFakeResolver(
   options: {
-    failFor?: (call: GenerateCall) => "transport" | "abort" | "overflow" | null;
+    failFor?: (call: GenerateCall) => "transport" | "abort" | "overflow" | "filtered" | null;
     latencyFor?: (call: GenerateCall) => number;
   } = {},
 ): { resolver: GenerationResolver; calls: GenerateCall[]; maxInFlight: () => number } {
@@ -41,6 +46,9 @@ function makeFakeResolver(
             call.instanceId,
             call.epoch,
           );
+        }
+        if (fail === "filtered") {
+          throw new ContentFilteredError("HTTP 400: 敏感内容 refusal", call.instanceId, call.epoch);
         }
         return {
           content: `content for ${call.instanceId} epoch ${call.epoch}`,
@@ -742,6 +750,40 @@ describe("runBenchmark", () => {
     // must never cost the run its remaining instances.
     expect(result.status).toBe("completed");
     expect(events).toEqual(["one:transport-failed", "two:transport-failed"]);
+  });
+
+  test("a content-filter refusal is a row, not a run abort — every instance still runs and verifies", async () => {
+    // Discovered live in calibration #26: an upstream moderation refusal on
+    // one DROP instance aborted the whole run. The refusal is instance-
+    // specific (retrying cannot pass the filter), so it is that instance's
+    // outcome — verified as a gate fail — and the run continues.
+    const fake = makeFakeResolver({
+      failFor: (call) => (call.instanceId === "one" ? "filtered" : null),
+    });
+    const benchmark = makeFakeBenchmark({
+      verifyOutcome: async (_instance, outcome) => ({
+        verifier: "drop_em_f1",
+        gate: false,
+        score: 0,
+        detail: { outcome: outcome.status },
+      }),
+    });
+
+    const events: string[] = [];
+    const result = await runBenchmark({
+      benchmark,
+      resolver: fake.resolver,
+      model: "zhipu/glm-5.3-flash",
+      runId: "run-1",
+      epochs: 1,
+      onVerification: (row, verification) => {
+        events.push(`${row.instanceId}:${(verification.detail as { outcome: string }).outcome}`);
+      },
+    });
+
+    expect(result.status).toBe("completed");
+    expect(events).toEqual(["one:transport-failed", "two:ok"]);
+    expect(fake.calls.some((call) => call.instanceId === "two")).toBe(true);
   });
 
   test("benchmarks without verifyOutcome produce no verification events", async () => {

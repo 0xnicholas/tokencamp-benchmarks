@@ -1,4 +1,9 @@
-import { AbortRunError, ContextOverflowError, TransportFailedError } from "./errors";
+import {
+  AbortRunError,
+  ContentFilteredError,
+  ContextOverflowError,
+  TransportFailedError,
+} from "./errors";
 import { attemptScopeKey } from "./attempts";
 import { computeRunScores } from "./scores";
 import type {
@@ -138,10 +143,15 @@ export async function runBenchmark(input: RunnerInput): Promise<RunResult> {
     try {
       outcome = await benchmark.runInstance(unit.instance, ctx);
     } catch (error) {
-      if (error instanceof TransportFailedError || error instanceof ContextOverflowError) {
-        // A context overflow is the instance's outcome (ADR-0007): the row is
-        // already recorded as context-limit by the adapter; verification still
-        // runs and scores it, and the run keeps every other instance.
+      if (
+        error instanceof TransportFailedError ||
+        error instanceof ContextOverflowError ||
+        error instanceof ContentFilteredError
+      ) {
+        // A transport failure or a per-instance upstream refusal (context
+        // overflow, content filter) is the instance's outcome (ADR-0007): the
+        // row is already recorded by the adapter; verification still runs and
+        // scores it, and the run keeps every other instance.
         outcome = {
           status: "transport-failed",
           content: null,

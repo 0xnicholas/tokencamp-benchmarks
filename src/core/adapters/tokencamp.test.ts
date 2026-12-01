@@ -1,7 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { AttemptLedger } from "../attempts";
 import { TokencampResolver } from "./tokencamp";
-import { AbortRunError, ContextOverflowError, TransportFailedError } from "../errors";
+import {
+  AbortRunError,
+  ContentFilteredError,
+  ContextOverflowError,
+  TransportFailedError,
+} from "../errors";
 import type { AttemptRecord, GenerateCall, ToolDefinition, Usage } from "../types";
 
 function makeCall(overrides: Partial<GenerateCall> = {}): GenerateCall {
@@ -451,6 +456,42 @@ describe("TokencampResolver retry and abort policy", () => {
     expect(calls).toHaveLength(1);
     expect(rows).toHaveLength(1);
     expect(rows[0]!.status).toBe("context-limit");
+  });
+
+  test("a 400 upstream content-filter refusal is an instance outcome, not a run abort — no retry, status content-filtered", async () => {
+    // Observed live 2026-12-01, zhipu via the gateway (calibration #26): the
+    // upstream passes its moderation refusal through under the generic
+    // invalid_request code, so the signature is the message, not the code.
+    const filtered = jsonResponse(
+      {
+        error: {
+          message:
+            "系统检测到输入或生成内容可能包含不安全或敏感内容，请您避免输入易产生敏感内容的提示语，感谢您的配合。",
+          type: "invalid_request_error",
+          code: "invalid_request",
+        },
+      },
+      400,
+    );
+    const { resolver, calls, rows } = setup([() => Promise.resolve(filtered)]);
+    await expect(resolver.generate(makeCall())).rejects.toThrow(ContentFilteredError);
+    // Retrying cannot pass the filter: exactly one call, no backoff.
+    expect(calls).toHaveLength(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.status).toBe("content-filtered");
+  });
+
+  test("a 400 without a content-filter signature stays systemic (prompt bugs must still abort loudly)", async () => {
+    const { resolver } = setup([
+      () =>
+        Promise.resolve(
+          jsonResponse(
+            { error: { message: "missing field `messages`", type: "invalid_request_error" } },
+            400,
+          ),
+        ),
+    ]);
+    await expect(resolver.generate(makeCall())).rejects.toThrow(AbortRunError);
   });
 
   test("treats a request timeout as transport and retries", async () => {

@@ -108,7 +108,12 @@ export interface SpendGuard {
 }
 
 /** Status of one attempt: the resolver's granularity, finer than the runner's OutcomeStatus. */
-export type AttemptStatus = "ok" | "transport-failed" | "systemic-error" | "context-limit";
+export type AttemptStatus =
+  | "ok"
+  | "transport-failed"
+  | "systemic-error"
+  | "context-limit"
+  | "content-filtered";
 
 /**
  * One billed sandbox tool execution inside an Agent Loop epoch (ADR-0007):
@@ -160,6 +165,8 @@ export interface ArtifactAttemptRow extends Omit<AttemptRecord, "cost" | "rawCal
   readonly cost: AttemptCost;
   readonly rawCalls: readonly AttemptArtifactRawCall[];
   readonly difficultyTier: string | null;
+  /** Benchmark-specific reporting slice (corpus Q&A Stratum); null elsewhere. */
+  readonly stratum: string | null;
   readonly verification: AttemptVerification | null;
 }
 
@@ -266,6 +273,7 @@ export type AttemptStopReason =
   | "epoch-clock"
   | "spend-cap"
   | "context-limit"
+  | "content-filtered"
   | "transport-failed"
   | "aborted";
 
@@ -354,6 +362,14 @@ export interface Benchmark {
    * artifact rows' difficultyTier field. null pre-calibration.
    */
   readonly instanceTiers?: () => Promise<ReadonlyMap<string, string>>;
+  /**
+   * Instance id → a benchmark-specific per-row reporting slice (corpus Q&A's
+   * answer_types Stratum), for the artifact rows' additive stratum field.
+   * Deliberately separate from instanceTiers: the tier seam is Difficulty's
+   * (ADR-0003 amendment), and a stratum is a stratification attribute, not a
+   * tier.
+   */
+  readonly instanceStrata?: () => Promise<ReadonlyMap<string, string>>;
   readonly runLevelScores?: (rows: readonly ScoredRow[]) => readonly RunLevelScore[];
   readonly primaryScore?: (rows: readonly ScoredRow[]) => PrimaryScore | undefined;
   /**
