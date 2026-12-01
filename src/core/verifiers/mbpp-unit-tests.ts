@@ -57,25 +57,42 @@ export interface MbppDetail {
 
 const FENCE_OPEN = /^```[^\n]*\n/;
 
+export interface ExtractCodeOptions {
+  /**
+   * Keep the output's leading whitespace instead of trimming it (default:
+   * trim). MBPP completions are whole functions, but HumanEval's canonical
+   * completion is a body-only fragment indented under the prompt's open def
+   * (the upstream dataset's own `canonical_solution` and example solutions are
+   * exactly that) — a leading trim turns valid Python into an
+   * IndentationError, so the model layer asks for this (#29 wrap-up).
+   */
+  readonly preserveIndent?: boolean;
+}
+
 /**
- * MBPP submission extraction: strip ONE leading markdown fence (with optional
- * language tag) when the output opens with one — everything through the last
- * closing fence is the code, trailing prose is dropped. Otherwise the output
- * runs verbatim. One uniform rule across all Task Configurations keeps scores
- * comparable: formatting variance stays out of the scoring.
+ * Submission extraction (MBPP's verifier and HumanEval's model benchmark):
+ * strip ONE leading markdown fence (with optional language tag) when the output
+ * opens with one — everything through the last closing fence is the code,
+ * trailing prose is dropped. Otherwise the output runs verbatim. One uniform
+ * rule keeps scores comparable: formatting variance stays out of the scoring.
  */
-export function extractCode(output: string): {
+export function extractCode(
+  output: string,
+  options: ExtractCodeOptions = {},
+): {
   readonly code: string;
   readonly mode: "verbatim" | "fenced";
 } {
-  const trimmed = output.trim();
-  if (!FENCE_OPEN.test(trimmed)) {
-    return { code: trimmed, mode: "verbatim" };
+  const code = options.preserveIndent === true ? output.trimEnd() : output.trim();
+  // Fence detection ignores leading whitespace either way: a fence opener is
+  // never indented code that must be preserved.
+  const probe = code.trimStart();
+  if (!FENCE_OPEN.test(probe)) {
+    return { code, mode: "verbatim" };
   }
-  const rest = trimmed.replace(FENCE_OPEN, "");
+  const rest = probe.replace(FENCE_OPEN, "");
   const closeIndex = rest.lastIndexOf("```");
-  const code = (closeIndex >= 0 ? rest.slice(0, closeIndex) : rest).trimEnd();
-  return { code, mode: "fenced" };
+  return { code: (closeIndex >= 0 ? rest.slice(0, closeIndex) : rest).trimEnd(), mode: "fenced" };
 }
 
 interface MbppVerifierParams {

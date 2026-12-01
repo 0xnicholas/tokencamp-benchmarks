@@ -20,7 +20,7 @@ export type {
 } from "./mbpp-unit-tests";
 export type { SwebenchDetail, SwebenchTestResults, SandboxTestStatus } from "./swebench-test-suite";
 export { DockerCodeTestRunner, buildDriverScript } from "./docker-code-runner";
-export { extractCode } from "./mbpp-unit-tests";
+export { extractCode, type ExtractCodeOptions } from "./mbpp-unit-tests";
 
 /**
  * The shared detail shape for a verdict on output that could not be scored at

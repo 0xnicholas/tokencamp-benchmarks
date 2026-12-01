@@ -162,6 +162,25 @@ describe("extractCode", () => {
     expect(code).toBe("def f(): pass");
   });
 
+  test("the default verbatim path trims — MBPP completions are whole functions", () => {
+    expect(extractCode("  def f(): pass  ").code).toBe("def f(): pass");
+    expect(extractCode("    return 1").code).toBe("return 1");
+  });
+
+  test("preserveIndent keeps a body-only fragment's indentation (HumanEval's canonical form)", () => {
+    // The upstream dataset's canonical_solution and example solutions are
+    // body-only fragments appended under the prompt's open def; trimming the
+    // first line's indent scored all 164 of them 0 (#29 wrap-up).
+    const body = "    for i in range(2):\n        assert i < 2\n    return True";
+    expect(extractCode(body, { preserveIndent: true })).toEqual({ code: body, mode: "verbatim" });
+    // trailing whitespace still goes; a fenced body-only block keeps its indent either way
+    expect(extractCode(`${body}\n\n`, { preserveIndent: true }).code).toBe(body);
+    expect(extractCode(`\`\`\`python\n${body}\n\`\`\``, { preserveIndent: true })).toEqual({
+      code: body,
+      mode: "fenced",
+    });
+  });
+
   test("an unterminated fence still strips the opening line", () => {
     const { code, mode } = extractCode("```python\ndef f(): pass");
     expect(mode).toBe("fenced");

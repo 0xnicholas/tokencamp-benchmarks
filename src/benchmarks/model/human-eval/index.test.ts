@@ -1,9 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
-import { rm } from "node:fs/promises";
-import { mkdtemp } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import path from "node:path";
 import type { HumanEvalInstance } from "../../../core/datasets";
 import { runBenchmark } from "../../../core/runner";
 import {
@@ -74,6 +70,14 @@ const CORRECT_COMPLETION =
 const WRONG_COMPLETION =
   "def has_close_elements(numbers: List[float], threshold: float) -> bool:\n    return False\n";
 
+/**
+ * The canonical HumanEval completion format: a body-only fragment, already
+ * indented for the prompt's open def (the upstream dataset's own
+ * `canonical_solution`).
+ */
+const BODY_ONLY_COMPLETION =
+  "    for i in range(len(numbers)):\n        for j in range(i + 1, len(numbers)):\n            if abs(numbers[i] - numbers[j]) < threshold:\n                return True\n    return False";
+
 /** A stub code-test runner: verdicts decided by the submitted text, calls counted. */
 function makeStubRunner(decide: (run: CodeTestRun) => CodeTestResult["outcome"] = () => "passed"): {
   runner: CodeTestRunner;
@@ -121,11 +125,25 @@ describe("human_eval prompt and composition", () => {
     expect(renderHumanEvalSubmission(HAS_CLOSE_ELEMENTS, fenced)).toBe(
       HAS_CLOSE_ELEMENTS.input.prompt + code,
     );
-    // verbatim output runs through the same reuse path (extractCode trims),
-    // so the submission is the official prompt + completion module
+    // verbatim output runs through the same reuse path, so the submission is
+    // the official prompt + completion module
     expect(renderHumanEvalSubmission(HAS_CLOSE_ELEMENTS, CORRECT_COMPLETION)).toBe(
       HAS_CLOSE_ELEMENTS.input.prompt + CORRECT_COMPLETION.trimEnd(),
     );
+  });
+
+  test("a body-only completion keeps its indentation — the canonical HumanEval format", () => {
+    // The upstream dataset's canonical_solution and example solutions are
+    // body-only fragments appended under the prompt's open docstring. MBPP's
+    // leading trim turned every one of the 164 reference solutions into an
+    // IndentationError, so the submission path preserves indentation (#29
+    // wrap-up).
+    expect(renderHumanEvalSubmission(HAS_CLOSE_ELEMENTS, BODY_ONLY_COMPLETION)).toBe(
+      HAS_CLOSE_ELEMENTS.input.prompt + BODY_ONLY_COMPLETION,
+    );
+    expect(
+      renderHumanEvalSubmission(HAS_CLOSE_ELEMENTS, "```python\n" + BODY_ONLY_COMPLETION + "\n```"),
+    ).toBe(HAS_CLOSE_ELEMENTS.input.prompt + BODY_ONLY_COMPLETION);
   });
 
   test("test composition rebuilds the official check program tail: def check + body + check(entry_point)", () => {
@@ -192,57 +210,52 @@ describe("human_eval benchmark", () => {
     const { runner, runs } = makeStubRunner((run) =>
       decodeDriverChunks(run.script).includes("for i in range(len(numbers))") ? "passed" : "failed",
     );
-    const dir = await mkdtemp(path.join(tmpdir(), "human-eval-scores-"));
-    try {
-      const { resolver } = makeStubResolver({
-        contentFor: (call) =>
-          call.instanceId === "human_eval-0" && call.epoch === 1
-            ? CORRECT_COMPLETION
-            : WRONG_COMPLETION,
-      });
-      const benchmark = createHumanEvalBenchmark({
-        instances: [HAS_CLOSE_ELEMENTS, POLY_CHECK],
-        codeTestRunner: runner,
-      });
-      const result = await runBenchmark({
-        benchmark,
-        resolver,
-        model: "minimax/minimax-m3",
-        runId: "run-human-eval",
-        epochs: 2,
-        concurrency: 4,
-      });
+    const { resolver } = makeStubResolver({
+      contentFor: (call) =>
+        call.instanceId === "human_eval-0" && call.epoch === 1
+          ? CORRECT_COMPLETION
+          : WRONG_COMPLETION,
+    });
+    const benchmark = createHumanEvalBenchmark({
+      instances: [HAS_CLOSE_ELEMENTS, POLY_CHECK],
+      codeTestRunner: runner,
+    });
+    const result = await runBenchmark({
+      benchmark,
+      resolver,
+      model: "minimax/minimax-m3",
+      runId: "run-human-eval",
+      epochs: 2,
+      concurrency: 4,
+    });
 
-      // every (instance, epoch) got an attempt row
-      expect(result.rows.length).toBe(4);
-      expect(result.rows.every((row: OutcomeRow) => row.benchmarkId === "human_eval")).toBe(true);
-      expect(result.rows.every((row: OutcomeRow) => row.layer === "model")).toBe(true);
+    // every (instance, epoch) got an attempt row
+    expect(result.rows.length).toBe(4);
+    expect(result.rows.every((row: OutcomeRow) => row.benchmarkId === "human_eval")).toBe(true);
+    expect(result.rows.every((row: OutcomeRow) => row.layer === "model")).toBe(true);
 
-      // the sandbox executed once per attempt, each script the official composition
-      expect(runs.length).toBe(4);
-      for (const run of runs) {
-        expect(run.image).toBe(HUMAN_EVAL_EXECUTION.image);
-        expect(run.networkOff).toBe(true);
-        expect(run.timeoutMs).toBe(HUMAN_EVAL_EXECUTION.timeoutS * 1000);
-      }
-
-      // pass@k over epochs per instance, averaged: human_eval-0 passes 1 of 2
-      // epochs (0.5), human_eval-32 passes 0 of 2 (0.0) → pass@1 = 0.25;
-      // pass@10/100 have n < k for every instance → null, not invented.
-      expect(result.scores).not.toBeNull();
-      const primary = result.scores!.primary!;
-      expect(primary.value).toBeCloseTo(0.25, 12);
-      expect(primary.weight).toBe(1);
-      const entry = result.scores!.runLevel[0]!;
-      expect(entry.name).toBe("human_eval");
-      expect(entry.metrics["pass@1"]!.value).toBeCloseTo(0.25, 12);
-      expect(entry.metrics["pass@10"]!.value).toBeNull();
-      expect(entry.metrics["pass@100"]!.value).toBeNull();
-      expect(entry.metrics.attempts!.value).toBe(4);
-      expect(entry.metrics.instances!.value).toBe(2);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
+    // the sandbox executed once per attempt, each script the official composition
+    expect(runs.length).toBe(4);
+    for (const run of runs) {
+      expect(run.image).toBe(HUMAN_EVAL_EXECUTION.image);
+      expect(run.networkOff).toBe(true);
+      expect(run.timeoutMs).toBe(HUMAN_EVAL_EXECUTION.timeoutS * 1000);
     }
+
+    // pass@k over epochs per instance, averaged: human_eval-0 passes 1 of 2
+    // epochs (0.5), human_eval-32 passes 0 of 2 (0.0) → pass@1 = 0.25;
+    // pass@10/100 have n < k for every instance → null, not invented.
+    expect(result.scores).not.toBeNull();
+    const primary = result.scores!.primary!;
+    expect(primary.value).toBeCloseTo(0.25, 12);
+    expect(primary.weight).toBe(1);
+    const entry = result.scores!.runLevel[0]!;
+    expect(entry.name).toBe("human_eval");
+    expect(entry.metrics["pass@1"]!.value).toBeCloseTo(0.25, 12);
+    expect(entry.metrics["pass@10"]!.value).toBeNull();
+    expect(entry.metrics["pass@100"]!.value).toBeNull();
+    expect(entry.metrics.attempts!.value).toBe(4);
+    expect(entry.metrics.instances!.value).toBe(2);
   });
 
   test("a transport-failed attempt is a failing epoch that never reaches the sandbox", async () => {
@@ -339,6 +352,19 @@ describe("human_eval dataset and integration", () => {
     });
     // the real suite passes for the real completion
     expect(correctResult.scores!.primary!.value).toBe(1);
+
+    // the canonical body-only completion format passes the real suite too (it
+    // used to score 0: the extraction trimmed its leading indentation)
+    const bodyOnly = createHumanEvalBenchmark({ instances: [realZero] });
+    const bodyOnlyResult = await runBenchmark({
+      benchmark: bodyOnly,
+      resolver: makeStubResolver({ contentFor: () => BODY_ONLY_COMPLETION }).resolver,
+      model: "minimax/minimax-m3",
+      runId: "run-human-eval-real-body-only",
+      epochs: 1,
+      concurrency: 1,
+    });
+    expect(bodyOnlyResult.scores!.primary!.value).toBe(1);
 
     const wrong = createHumanEvalBenchmark({ instances: [realZero] });
     const wrongResult = await runBenchmark({

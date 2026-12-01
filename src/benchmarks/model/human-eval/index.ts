@@ -48,7 +48,11 @@ import type {
  * and execs it as one module; this benchmark composes the same program across
  * the MBPP driver's three chunks (submission = prompt + extracted code,
  * setup = the tests' import lines, test = def check + body + the call), which
- * is the identical module order with identical scope semantics.
+ * is the identical module order with identical scope semantics. The extraction
+ * keeps the completion's leading indentation: the canonical HumanEval
+ * completion is a body-only fragment appended under the prompt's open def, so
+ * MBPP's leading trim scored all 164 upstream reference solutions 0 (the #29
+ * wrap-up).
  */
 
 export const HUMAN_EVAL_BENCHMARK_ID = "human_eval";
@@ -64,7 +68,10 @@ Respond with the complete function definition and nothing else — no tests, no 
 /**
  * The pinned execution sandbox (ADR-0005's code-sandbox values, applied to the
  * model layer): one ephemeral `python:3.12-slim` container per attempt, no
- * network, 10s per check program — the official execution.py default.
+ * network, 10s per check program. The budget is MBPP's per-test 10s, not the
+ * upstream script's default — `evaluate_functional_correctness`'s `timeout`
+ * defaults to 3.0s and `execution.py` carries no default at all — disclosed in
+ * ADR-0005's #29 amendment.
  */
 export const HUMAN_EVAL_EXECUTION = {
   image: "python:3.12-slim",
@@ -109,10 +116,12 @@ export function renderHumanEvalPrompt(instance: HumanEvalInstance): string {
 /**
  * The submission chunk: the official `prompt + completion` concatenation, with
  * extraction owned by the reused `extractCode` (one leading fence stripped when
- * present — the MBPP rule, so formatting variance stays out of scoring).
+ * present — the MBPP rule, so formatting variance stays out of scoring). The
+ * leading indentation survives: the canonical completion is a body-only
+ * fragment indented under the prompt's open def (`preserveIndent`).
  */
 export function renderHumanEvalSubmission(instance: HumanEvalInstance, content: string): string {
-  return instance.input.prompt + extractCode(content).code;
+  return instance.input.prompt + extractCode(content, { preserveIndent: true }).code;
 }
 
 /**
@@ -137,12 +146,12 @@ interface AttemptVerdict {
 }
 
 /**
- * The run-level pass@k aggregation (the reference's `estimate_pass_at_k` over
+ * The run-level pass@k aggregation (the upstream `estimate_pass_at_k` over
  * per-problem (n, c), then `.mean()`): n = completed epochs per instance (the
  * rows' distinct epochs — per-try retry rows of one epoch collapse back into
  * it), c = passing epochs. A k with n < k reports null — for the run, exactly
- * like the reference's `(total >= k).all()` guard — never a partial mean over
- * the instances that happen to qualify.
+ * like the upstream evaluation script's `(total >= k).all()` guard — never a
+ * partial mean over the instances that happen to qualify.
  */
 function humanEvalRunLevelScores(
   rows: readonly ScoredRow[],
