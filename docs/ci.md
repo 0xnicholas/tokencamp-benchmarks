@@ -10,7 +10,14 @@ Two workflows, both in `.github/workflows/`, both gated on the same quality chec
 Benchmark runs cost real money and published artifacts are append-only, so nothing
 runs or publishes without a human dispatching it.
 
-## One-time setup (repo owner)
+**Status (2026-12-01): publishing is deferred.** v1 development stops at implemented
+benchmarks plus this pipeline. Nothing is dispatched, no run is published, no Pages
+origin exists, and the owner-side setup below is deliberately not done — read the rest
+of this file as the reference runbook for a resumed publish (ADR-0008 deferral
+amendment). The quality workflows (`ci.yml` / `quality.yml`) are unaffected and run on
+every push and pull request.
+
+## One-time setup (repo owner — deferred, reference only)
 
 1. **Enable Pages**: Settings → Pages → Build and deployment → Source: **GitHub Actions**.
    Default origin: `https://0xnicholas.github.io/tokencamp-benchmarks/`.

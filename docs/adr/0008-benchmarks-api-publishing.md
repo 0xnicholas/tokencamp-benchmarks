@@ -211,3 +211,33 @@ Disclosure is the gate; consumers judge coverage from the payload.
 Checked and fine: a dispatch where every run dies before writing artifacts downloads
 zero artifacts, and `publish-runs.ts`'s own refusal ("no finished runs in artifacts")
 is what goes red — no opaque tool error on that path.
+
+## Amendment (2026-12-01, publishing deferred — operator decision)
+
+No run is dispatched and nothing is published in v1 development. The contract at the
+top of this ADR is unchanged; it stands as the design a resumed publish must satisfy,
+not as a description of the current state. What actually exists today:
+
+- **No publish branch, no Pages, no published tree.** No workflow has ever run
+  (`main` is local-only), so there is no `runs.json`, no `runs/<runId>/` directory, and
+  no origin serving anything. The `benchmarks-api` / `benchmarks-api-dryrun` branches
+  described above are uncreated.
+- **The pipeline, `ci/plan.json` and `scripts/publish-runs.ts` stay as built and
+  reviewed.** `bun run ci:fixture` still writes the two fixture runs (a task-layer and a
+  model-layer report) into a local artifact directory — that local tree is the only
+  form the publish payload takes for now, and it never carries invented numbers into a
+  public URL.
+- **The owner-side prerequisites are deliberately not done** — Pages source, workflow
+  write permission, `TOKENCAMP_API_KEY`, `TOKENCAMP_BASE_URL` and the optional
+  variables. They stay on the repository-configuration ticket, and the pipeline keeps
+  failing fast, naming the missing setting, if anything is ever dispatched.
+- **`ci/plan.json`'s `maxSpendUsd` values are unreviewed safety valves, not agreed
+  limits**, and no `BENCH_RUNNER` is chosen for the agentic layer — both were decisions
+  that only had meaning alongside a dispatch.
+- **ADR-0005's quality/CPET arithmetic that the report renders is now exercised only by
+  fixtures and tests**, so its first contact with real run data is deferred with the
+  publishing. That is a coverage gap to remember, not a defect: filling it needs a run.
+
+The reason is scope, not capability. The effort's current definition of done stops at
+implemented benchmarks plus a publish path that can be pointed at them; the contract
+above remains the target for whoever resumes.

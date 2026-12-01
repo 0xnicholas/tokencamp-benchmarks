@@ -74,3 +74,19 @@ The Calibration Run's fill path is `scripts/fetch-datasets.ts --difficulty <run-
 **Fill contract.** Only instances the run verified get rewritten; a line not covered by the run keeps its exact bytes, so a file's sha256 moves only when its difficulty actually changes (a loop-form agentic run fills only the first-report 50; instances it never touched stay null — difficulty ships null until calibrated). The fill refuses loudly — for the whole run, before anything is written — when a covered instance's verification rows don't add up (wrong count, or an attempt without a verdict), when a run instance exists in none of the benchmark's files (config drift), or when the run's benchmark is model-layer (model instances carry no difficulty). Touched files are re-pinned in `pins.json` with `difficulty_calibration {run_id, calibrated_at, model, attempts_per_instance}` beside their new sha256; instances and Golden Answers stay byte-identical otherwise. Benchmark id → files is pinned in the script: `code_generation_mbpp` (1 file), `corpus_qa` (1), `structured_extraction` (both seeds), `agentic_repo_task` / `agentic_repo_task_single_shot` (both share instance ids across the full 300 and the first-report 50, so one single-shot run fills both).
 
 **The tier seam is Difficulty's again.** The #25 amendment required this decision to be made explicitly when calibration filled: the `instanceTiers` seam returns to `instanceTiersOf` (difficulty from the frozen dataset) on **every** benchmark. Corpus Q&A's stratum slice **moves to a dedicated seam** — a new additive `Benchmark.instanceStrata` → artifact row `stratum` field (ADR-0002 amendment), carrying the same `answer_types` labels (`span` / `number` / `date`, multi-type joined with `+`). The compound-label option is rejected (composite keys would corrupt the published `byDifficultyTier` grouping it was meant to feed); dropping the slice is rejected (#25's per-stratum reporting survives at zero cost to the tier semantics). Only `corpus_qa` declares `instanceStrata`; the other task benchmarks expose difficulty only.
+
+## Amendment (2026-12-01, calibration deferred — operator decision, #26)
+
+v1 development stops before the Calibration Run. The derivation rule above is unchanged — a tier still comes only from a Calibration Run's baseline pass rate, written by the fill path in the amendment above — but the run is not executed, so the frozen datasets ship with what they have:
+
+| seed | instances | difficulty |
+|---|---|---|
+| Corpus Q&A (DROP dev, stratified) | 300 | calibrated: 75 hard / 47 medium / 178 easy (`calibration.corpus-qa-20261201d`) |
+| Code generation (MBPP test) | 500 | null |
+| Structured extraction (synthetic + ExtractBench) | 150 + 100 | null |
+| Agentic repo task (SWE-bench Lite) | 300 / first-report 50 | null |
+| Model layer (MMLU-Pro) | 12,032 | null — model instances carry no difficulty at all |
+
+Nothing is invented to cover the gap: no static heuristic (file size, test count, prompt length), no proxy tier, no extrapolation from the one calibrated run. A tier that did not come from a pass rate is not a tier, and mixing the two would make `byDifficultyTier` incomparable across columns.
+
+Consequences downstream, all already the schema's default behaviour: attempt rows for the uncalibrated task types carry `difficultyTier: null`; `summary.json`'s `byDifficultyTier` groups them under null rather than dropping them; published scores for those types report no difficulty; and per-tier comparisons have nothing to select on until calibration resumes (the resume recipe lives on #26). The tier/stratum split above is a schema decision, not a calibration outcome — it stands unchanged.

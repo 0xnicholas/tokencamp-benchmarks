@@ -165,7 +165,7 @@ _Avoid_: Ground truth label, reference solution
 The deterministic check of a Task Type that compares a task outcome against the Golden Answer and produces the Quality Gate verdict and Quality Score.
 
 **Difficulty** (难度):
-A per-Task-Instance attribute derived post-hoc from Baseline Pass Rate, in three tiers (easy / medium / hard) computed per Task Type.
+A per-Task-Instance attribute derived post-hoc from Baseline Pass Rate, in three tiers (easy / medium / hard) computed per Task Type. It is **null** for any instance no Calibration Run has covered — the default state, since a tier that did not come from a pass rate is not a tier (ADR-0003 deferral amendment; v1 ships only corpus Q&A calibrated).
 _Avoid_: Human-rated difficulty, hardness label
 
 **Stratum** (分层):
@@ -177,7 +177,7 @@ The pass rate of the Calibration Configuration over repeated runs of a Task Inst
 _Avoid_: Score, ranking
 
 **Calibration Run** (校准跑):
-A pinned, low-cost Benchmark Run that derives Baseline Pass Rates and fills in Difficulty before the first official report run.
+A pinned, low-cost Benchmark Run that derives Baseline Pass Rates and fills in Difficulty before the first official report run. Not a precondition for building or shipping a benchmark — only for publishing measured tiers.
 _Avoid_: Warm-up run, smoke test
 
 **Calibration Configuration** (校准配置):
