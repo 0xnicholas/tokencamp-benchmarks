@@ -44,7 +44,7 @@
       "seed": "drop-dev-stratified",
       "path": "datasets/corpus_qa/drop-dev-stratified/instances.jsonl",
       "instances": 300,
-      "sha256": "f1feeb156765349a155e5b8a20d983fa118bf5c3f9e46c754cc5c53e187377f8",
+      "sha256": "adf0421ca7f49bcfb59cbcb39a58210974f72e28a7cb1497301ff8d9028a6305",
       "license": "CC BY-SA 4.0",
       "attribution": "DROP (Discrete Reasoning Over Paragraphs), Allen Institute for AI — https://allennlp.org/drop. Vendored slice distributed under CC BY-SA 4.0; it carries the upstream share-alike terms.",
       "derivation": "drop_dataset_dev.json, stratified by answer type (date > number > span, since DROP answers are multi-type) with proportional largest-remainder allocation and a fixed sample seed (20261126). expected_outcome carries gold surfaces plus validated_answers (ADR-0005 takes the max over both).",
@@ -53,6 +53,12 @@
         "revision": "drop-dataset.zip etag 1f73566ba43a4ec6722967d418c3478c (fetched 2026-11-26)",
         "license": "CC BY-SA 4.0",
         "sha256": null
+      },
+      "difficulty_calibration": {
+        "run_id": "calibration.corpus-qa-20261201d",
+        "calibrated_at": "2026-12-01T08:41:12.764Z",
+        "model": "zhipu/glm-5.3-flash",
+        "attempts_per_instance": 3
       }
     },
     {
