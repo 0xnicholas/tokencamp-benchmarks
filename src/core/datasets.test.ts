@@ -22,7 +22,9 @@ import {
   type CodegenInstance,
   type CorpusQaInstance,
   type ExtractionInstance,
+  type HumanEvalInstance,
   type MmluProInstance,
+  parseModelInstanceFile,
 } from "./datasets";
 
 const ROOT = "datasets";
@@ -358,9 +360,29 @@ describe("frozen model dataset (CI gate)", () => {
     expect([...instanceCategories].sort()).toEqual(categories.sort());
   });
 
+  test("HumanEval carries all 164 problems with executable grading material", () => {
+    const humanEval = parseModelInstanceFile(
+      readFileSync(`${ROOT}/model/human_eval/instances.jsonl`, "utf8"),
+    ) as HumanEvalInstance[];
+    expect(humanEval).toHaveLength(164);
+    for (const instance of humanEval) {
+      expect(instance.input.prompt.endsWith("\n")).toBe(true);
+      expect(instance.input.prompt).toContain(instance.target.entry_point);
+      expect(instance.target.check_body).toContain("assert");
+      // the composer's re-indent rule needs every body line non-blank
+      for (const line of instance.target.check_body.split("\n")) {
+        expect(line.length).toBeGreaterThan(0);
+      }
+      expect(instance.contamination.disclosed).toBe(true);
+    }
+    // the row ids track the upstream task ids in file order
+    expect(humanEval[0]!.id).toBe("human_eval-0");
+    expect(humanEval[163]!.id).toBe("human_eval-163");
+  });
+
   test("pins record both model datasets, their licences and contamination", () => {
     const pins = loadPins(ROOT);
-    expect(pins.model_datasets).toHaveLength(2);
+    expect(pins.model_datasets).toHaveLength(3);
     const gpqaPin = pins.model_datasets.find((pin) => pin.benchmark === "gpqa_diamond")!;
     const mmluPin = pins.model_datasets.find((pin) => pin.benchmark === "mmlu_pro")!;
     // GPQA's upstream is gated: fetched, never committed.
@@ -378,9 +400,16 @@ describe("frozen model dataset (CI gate)", () => {
       expect(pin.source.revision.length).toBeGreaterThan(0);
       expect(pin.contamination.disclosed).toBe(true);
     }
+    // HumanEval is vendored (MIT) and disclosed contaminated (ticket #29).
+    const humanEvalPin = pins.model_datasets.find((pin) => pin.benchmark === "human_eval")!;
+    expect(humanEvalPin.vendored).toBe(true);
+    expect(humanEvalPin.instances).toBe(164);
+    expect(humanEvalPin.license).toBe("MIT");
+    expect(humanEvalPin.contamination.disclosed).toBe(true);
+    expect(humanEvalPin.source.revision).toBe("b9453e8f1865df0a0057a1383767caa400acfbcf");
   });
 
-  test("the model schema parses and names both benchmarks", () => {
+  test("the model schema parses and names every model benchmark", () => {
     const schema = JSON.parse(
       readFileSync(`${ROOT}/schema/model-instance.schema.json`, "utf8"),
     ) as { properties: { benchmark: { enum: string[] } } };
@@ -399,6 +428,37 @@ describe("frozen model dataset (CI gate)", () => {
 
     const undisclosed = { ...base, contamination: { disclosed: false, notes: "nope" } };
     expect(validateModelInstance(undisclosed)).toContain("contamination.disclosed: must be true");
+  });
+
+  test("a HumanEval instance validates on its own envelope — prompt, entry point, check body", () => {
+    const humanEval = parseModelInstanceFile(
+      readFileSync(`${ROOT}/model/human_eval/instances.jsonl`, "utf8"),
+    ) as HumanEvalInstance[];
+    const base = humanEval[0]!;
+    expect(validateModelInstance(base)).toEqual([]);
+
+    const noPrompt = { ...base, input: {} };
+    expect(validateModelInstance(noPrompt).join("\n")).toContain("input.prompt");
+
+    const noEntry = { ...base, target: { ...base.target, entry_point: "" } };
+    expect(validateModelInstance(noEntry).join("\n")).toContain("target.entry_point");
+
+    const drift = { ...base, target: { ...base.target, entry_point: "unrelated_function" } };
+    expect(validateModelInstance(drift).join("\n")).toContain("target.entry_point");
+
+    const noAsserts = { ...base, target: { ...base.target, check_body: "x = 1" } };
+    expect(validateModelInstance(noAsserts).join("\n")).toContain("target.check_body");
+
+    const noImportsField = {
+      ...base,
+      target: { entry_point: base.target.entry_point, check_body: base.target.check_body },
+    };
+    expect(validateModelInstance(noImportsField).join("\n")).toContain("target.imports");
+
+    // an MCQ row never validates as human_eval: its question/options input and
+    // answer-letter target fail every human_eval envelope check
+    const mcqAsHumanEval = { ...mmluPro[0]!, benchmark: "human_eval" as const };
+    expect(validateModelInstance(mcqAsHumanEval).length).toBeGreaterThan(0);
   });
 
   test("model files are not mistaken for task instances", () => {

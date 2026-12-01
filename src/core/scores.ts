@@ -13,10 +13,15 @@ import type { Benchmark, ScoredRow, RunScores } from "./types";
  * the artifact store rescores everything on disk before writing `summary.json`
  * (a resumed run's summary must cover the attempts it resumed from).
  */
-export function computeRunScores(
+export async function computeRunScores(
   benchmark: Benchmark,
   rows: readonly ScoredRow[],
-): RunScores | null {
+): Promise<RunScores | null> {
+  // Execution-backed benchmarks (HumanEval, ticket #29) produce the whole
+  // block async; the sync pair serves the pure-function benchmarks (MCQ).
+  if (benchmark.runScoresAsync !== undefined) {
+    return benchmark.runScoresAsync(rows);
+  }
   if (benchmark.runLevelScores === undefined && benchmark.primaryScore === undefined) {
     return null;
   }

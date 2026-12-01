@@ -313,7 +313,8 @@ export interface OutcomeRow extends InstanceOutcome {
 
 export interface RunLevelScore {
   readonly name: string;
-  readonly metrics: Readonly<Record<string, { readonly value: number }>>;
+  /** A metric whose value is null was not computable (e.g. pass@k with n < k) — reported, never invented. */
+  readonly metrics: Readonly<Record<string, { readonly value: number | null }>>;
 }
 
 export interface PrimaryScore {
@@ -372,6 +373,16 @@ export interface Benchmark {
   readonly instanceStrata?: () => Promise<ReadonlyMap<string, string>>;
   readonly runLevelScores?: (rows: readonly ScoredRow[]) => readonly RunLevelScore[];
   readonly primaryScore?: (rows: readonly ScoredRow[]) => PrimaryScore | undefined;
+  /**
+   * Execution-backed run-level scoring (ticket #29): the whole scores block
+   * computed async — HumanEval runs its frozen tests through the sandbox
+   * here, because a code benchmark's verdicts do not exist until code has
+   * executed. Declared instead of (not in addition to) the sync pair, which
+   * stays for the pure-function benchmarks (MCQ). Called wherever the sync
+   * hooks are: after the runner's units conclude, and on the artifact
+   * rescore of a resumed run.
+   */
+  readonly runScoresAsync?: (rows: readonly ScoredRow[]) => Promise<RunScores>;
   /**
    * Evaluation Engine hook (ADR-0005, ticket #16): run the Task Type's Verifier
    * on one attempt outcome. Called for every recorded outcome — including

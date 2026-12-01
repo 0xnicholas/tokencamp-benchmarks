@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "generated_at": "2026-11-27T13:44:29.636Z",
+  "generated_at": "2026-12-01T09:32:05.479Z",
   "fetch_script": "scripts/fetch-datasets.ts",
   "verifier_params": {
     "mbpp_unit_tests": {
@@ -168,6 +168,28 @@
       "contamination": {
         "disclosed": true,
         "notes": "MMLU-Pro (2024) questions are public, and it is adapted from MMLU and other public sources — less saturated than MMLU, but not uncontaminated. Disclosed, not mitigated."
+      },
+      "canary": null
+    },
+    {
+      "benchmark": "human_eval",
+      "seed": "human-eval",
+      "path": "datasets/model/human_eval/instances.jsonl",
+      "vendored": true,
+      "instances": 164,
+      "sha256": "5bf7eb513603863bbf0937044fff881053002668f6d78e1f8a8ee068f0b3f2ef",
+      "license": "MIT",
+      "attribution": "HumanEval (Chen et al. 2021), OpenAI — https://github.com/openai/human-eval. MIT.",
+      "derivation": "The 164 problems of data/HumanEval.jsonl.gz in file order, fetched via codeload from the pinned commit. input.prompt = the canonical completion prompt verbatim (it ends with a newline). target.entry_point = the canonical entry point; target.imports = the test module's import lines, hoisted from wherever they sat (module preamble or check body) and deduplicated in first-appearance order; target.check_body = the check function's body dedented one level with blank lines dropped — the benchmark rebuilds the official check program `def check(candidate): <body>; check(<entry_point>)` and execs it as ONE module per attempt (procedural bodies — seeded-RNG loops, for-loops, setup lines — do not decompose into per-assert units). The inert METADATA dict is dropped; the upstream `canonical_solution` is never vendored.",
+      "source": {
+        "url": "https://codeload.github.com/openai/human-eval/tar.gz/b9453e8f1865df0a0057a1383767caa400acfbcf",
+        "revision": "b9453e8f1865df0a0057a1383767caa400acfbcf",
+        "license": "MIT",
+        "sha256": "b796127e635a67f93fb35c04f4cb03cf06f38c8072ee7cee8833d7bee06979ef"
+      },
+      "contamination": {
+        "disclosed": true,
+        "notes": "HumanEval (2021) is one of the most widely used code benchmarks and is heavily represented in public training corpora, including mixes derived from GitHub; scores are contaminated by construction. Disclosed, not mitigated (ADR-0003's disclose-don't-mitigate policy applied to the model layer)."
       },
       "canary": null
     }

@@ -1,6 +1,6 @@
 import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { unzipSync } from "fflate";
+import { gunzipSync, unzipSync } from "fflate";
 import { parquetReadObjects } from "hyparquet";
 import { extractText, getDocumentProxy } from "unpdf";
 
@@ -34,6 +34,7 @@ import {
 } from "../src/core/difficulty";
 import { canonicalJson } from "../src/core/artifacts";
 import { seededPermutation } from "../src/benchmarks/model/mcq/shuffle";
+import { buildHumanEvalInstance } from "../src/benchmarks/model/human-eval/freeze";
 import { SYNTHETIC_PER_TEMPLATE, generateSyntheticInstances } from "./seeds/synthetic-extraction";
 
 /**
@@ -59,6 +60,13 @@ const REFRESH = args.has("--refresh");
 const PIN_DIGESTS = args.has("--pin-digests");
 /** Re-derive only the model layer and merge into the existing pins (no task re-freeze). */
 const MODEL_ONLY = args.has("--model-only");
+/**
+ * Re-freeze ONE model benchmark and merge into the existing pins (`--model-benchmark
+ * human_eval`): adding a model benchmark must not re-download every other seed —
+ * same spirit as `--model-only`, one level down. Only vendored benchmarks have a
+ * scoped path; the fetched ones (GPQA) need the HF mirror of a full re-freeze.
+ */
+const MODEL_SCOPE = valueFlag("--model-benchmark");
 /** Fill mode: `--difficulty <run-id>` reads a Calibration Run's verifications (ticket #26). */
 const DIFFICULTY_RUN_ID = valueFlag("--difficulty");
 const DIFFICULTY_RUNS_DIR_DEFAULT = ".cache/runs";
@@ -759,11 +767,24 @@ const MMLU_PRO_TEST_PARQUET = "data/test-00000-of-00001.parquet";
 const MMLU_PRO_VALIDATION_PARQUET = "data/validation-00000-of-00001.parquet";
 const MMLU_PRO_FEW_SHOT_PER_CATEGORY = 5;
 
+/**
+ * HumanEval (ticket #29): pinned to the tip commit of openai/human-eval. The
+ * freeze environment reaches github.com but not raw.githubusercontent.com, so
+ * the tarball comes from codeload; the dataset file lives gzipped inside it
+ * (`data/HumanEval.jsonl.gz`), unpacked with fflate.
+ */
+const HUMAN_EVAL_REPO = "openai/human-eval";
+const HUMAN_EVAL_SHA = "b9453e8f1865df0a0057a1383767caa400acfbcf";
+const HUMAN_EVAL_TARBALL_CACHE = "model/human-eval.tar.gz";
+const HUMAN_EVAL_DATA_SUFFIX = "data/HumanEval.jsonl.gz";
+
 const MODEL_CONTAMINATION = {
   gpqa_diamond:
     "GPQA Diamond (2023) circulates in papers, blog posts and eval harnesses, so some leakage is expected; the upstream canary string is pinned in datasets/pins.json. Disclosed, not mitigated (ADR-0003's policy applied to the model layer).",
   mmlu_pro:
     "MMLU-Pro (2024) questions are public, and it is adapted from MMLU and other public sources — less saturated than MMLU, but not uncontaminated. Disclosed, not mitigated.",
+  human_eval:
+    "HumanEval (2021) is one of the most widely used code benchmarks and is heavily represented in public training corpora, including mixes derived from GitHub; scores are contaminated by construction. Disclosed, not mitigated (ADR-0003's disclose-don't-mitigate policy applied to the model layer).",
 } as const;
 
 async function hfDatasetRevision(repo: string): Promise<string> {
@@ -981,6 +1002,110 @@ function buildMmluProFewShot(validation: readonly MmluProSeedRow[]): MmluProFewS
   return byCategory;
 }
 
+/**
+ * Extracts one file from a POSIX tar archive by name suffix, skipping pax
+ * extended headers (`x`/`g`) and everything else. 512-byte header blocks:
+ * name @0, size @124 (octal), typeflag @156; data follows, padded to 512.
+ */
+function tarExtractFile(archive: Uint8Array, nameSuffix: string): Uint8Array {
+  const decoder = new TextDecoder();
+  let offset = 0;
+  while (offset + 512 <= archive.byteLength) {
+    const header = archive.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break; // end-of-archive block
+    const name = decoder.decode(header.subarray(0, 100)).replace(/\0.*$/, "");
+    const sizeField = decoder.decode(header.subarray(124, 136)).replace(/\0.*$/, "").trim();
+    const size = parseInt(sizeField, 8);
+    if (!Number.isFinite(size) || size < 0) {
+      throw new Error(`human-eval tarball: unreadable header size at offset ${offset}`);
+    }
+    const typeflag = String.fromCharCode(header[156] ?? 48);
+    const dataStart = offset + 512;
+    const dataEnd = dataStart + size;
+    if (dataEnd > archive.byteLength) {
+      throw new Error(`human-eval tarball: truncated entry ${name}`);
+    }
+    const isRegularFile = typeflag === "0" || typeflag === "\0";
+    if (isRegularFile && name.endsWith(nameSuffix)) {
+      return archive.subarray(dataStart, dataEnd);
+    }
+    offset = dataStart + Math.ceil(size / 512) * 512;
+  }
+  throw new Error(`human-eval tarball: no entry named *${nameSuffix}`);
+}
+
+interface HumanEvalSeed {
+  readonly rows: readonly {
+    readonly task_id: string;
+    readonly prompt: string;
+    readonly entry_point: string;
+    readonly test: string;
+  }[];
+  readonly sourceSha256: string;
+}
+
+async function fetchHumanEval(): Promise<HumanEvalSeed> {
+  const tarball = await cachedBytes(
+    HUMAN_EVAL_TARBALL_CACHE,
+    `https://codeload.github.com/${HUMAN_EVAL_REPO}/tar.gz/${HUMAN_EVAL_SHA}`,
+  );
+  const archive = gunzipSync(tarball);
+  const dataGz = tarExtractFile(archive, HUMAN_EVAL_DATA_SUFFIX);
+  const jsonl = new TextDecoder().decode(gunzipSync(dataGz));
+  const rows = jsonl
+    .split("\n")
+    .filter((line) => line.length > 0)
+    .map((line) => JSON.parse(line) as HumanEvalSeed["rows"][number]);
+  return { rows, sourceSha256: sha256Hex(dataGz) };
+}
+
+/**
+ * Freezes HumanEval into the vendored model-layer tree: 164 Model Instances
+ * carrying the prompt, the canonical entry point, the tests' import lines and
+ * the check body — the reference solution is never vendored (the upstream
+ * `canonical_solution` field is dropped here, at the only place it exists).
+ * Shared by the full re-freeze and the `--model-benchmark human_eval` scope.
+ */
+async function buildHumanEvalPin(): Promise<ModelDatasetPin> {
+  const humanEval = await fetchHumanEval();
+  const seedRef: SeedRef = {
+    name: "human-eval",
+    version: `${HUMAN_EVAL_REPO}@${HUMAN_EVAL_SHA}`,
+    license: "MIT",
+    source_url: `https://github.com/${HUMAN_EVAL_REPO}/tree/${HUMAN_EVAL_SHA}`,
+  };
+  const instances = humanEval.rows.map((row, index) =>
+    buildHumanEvalInstance(row, index, seedRef, {
+      disclosed: true,
+      notes: MODEL_CONTAMINATION.human_eval,
+    }),
+  );
+  const path = join(MODEL_DIR, "human_eval", "instances.jsonl");
+  const sha256 = writeFileWithHash(join(DATASETS_DIR, path), toLines(instances));
+  console.log(`  ${instances.length} instances (reference solutions never vendored)`);
+  return {
+    benchmark: "human_eval",
+    seed: "human-eval",
+    path: `datasets/${path}`,
+    vendored: true,
+    instances: instances.length,
+    sha256,
+    license: "MIT",
+    attribution:
+      "HumanEval (Chen et al. 2021), OpenAI — https://github.com/openai/human-eval. MIT.",
+    derivation:
+      "The 164 problems of data/HumanEval.jsonl.gz in file order, fetched via codeload from the pinned commit. input.prompt = the canonical completion prompt verbatim (it ends with a newline). target.entry_point = the canonical entry point; target.imports = the test module's import lines, hoisted from wherever they sat (module preamble or check body) and deduplicated in first-appearance order; target.check_body = the check function's body dedented one level with blank lines dropped — the benchmark rebuilds the official check program `def check(candidate): <body>; check(<entry_point>)` and execs it as ONE module per attempt (procedural bodies — seeded-RNG loops, for-loops, setup lines — do not decompose into per-assert units). The inert METADATA dict is dropped; the upstream `canonical_solution` is never vendored.",
+    source: {
+      url: `https://codeload.github.com/${HUMAN_EVAL_REPO}/tar.gz/${HUMAN_EVAL_SHA}`,
+      revision: HUMAN_EVAL_SHA,
+      license: "MIT",
+      sha256: humanEval.sourceSha256,
+    },
+    contamination: { disclosed: true, notes: MODEL_CONTAMINATION.human_eval },
+    canary: null,
+  };
+}
+
 function writeFileWithHash(path: string, text: string): string {
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, text);
@@ -1023,6 +1148,9 @@ async function buildModelPins(): Promise<{
   console.log(
     `  ${mmluInstances.length} instances + ${Object.keys(fewShot).length} categories × ${MMLU_PRO_FEW_SHOT_PER_CATEGORY} CoT examples @ ${mmlu.revision.slice(0, 12)}`,
   );
+
+  console.log(`→ HumanEval (${HUMAN_EVAL_REPO} @ ${HUMAN_EVAL_SHA.slice(0, 12)}, vendored — MIT)`);
+  const humanEvalPin = await buildHumanEvalPin();
 
   return {
     datasets: [
@@ -1068,6 +1196,7 @@ async function buildModelPins(): Promise<{
         contamination: { disclosed: true, notes: MODEL_CONTAMINATION.mmlu_pro },
         canary: null,
       },
+      humanEvalPin,
     ],
     assets: [
       {
@@ -1581,6 +1710,40 @@ async function main(): Promise<void> {
     return;
   }
   mkdirSync(CACHE_DIR, { recursive: true });
+
+  if (MODEL_SCOPE !== undefined) {
+    // Scoped re-freeze: one model benchmark, everything else preserved as-is
+    // (task pins, the other model pins and assets, agentic image status).
+    if (MODEL_SCOPE !== "human_eval") {
+      throw new Error(
+        `--model-benchmark ${MODEL_SCOPE}: only human_eval has a scoped freeze (gpqa_diamond and mmlu_pro are fetched from the HF mirror — re-run --model-only where it is reachable)`,
+      );
+    }
+    const existing = loadPins();
+    console.log(
+      `→ HumanEval (${HUMAN_EVAL_REPO} @ ${HUMAN_EVAL_SHA.slice(0, 12)}, vendored — MIT)`,
+    );
+    const humanEvalPin = await buildHumanEvalPin();
+    const modelDatasets = [
+      ...existing.model_datasets.filter((pin) => pin.benchmark !== "human_eval"),
+      humanEvalPin,
+    ];
+    const pinsFile: DatasetPins = {
+      format_version: existing.format_version,
+      generated_at: GENERATED_AT,
+      fetch_script: existing.fetch_script,
+      verifier_params: existing.verifier_params,
+      datasets: existing.datasets,
+      model_datasets: modelDatasets,
+      model_assets: existing.model_assets,
+      agentic_images: existing.agentic_images,
+    };
+    writeFileSync(join(DATASETS_DIR, "pins.json"), `${JSON.stringify(pinsFile, null, 2)}\n`);
+    console.log(
+      `\n✓ re-froze ${MODEL_SCOPE} (${humanEvalPin.instances} instances); ${modelDatasets.length} model dataset pins, ${existing.datasets.length} task pins preserved`,
+    );
+    return;
+  }
 
   const model = await buildModelPins();
   let task: { datasets: readonly DatasetPin[]; agenticImages: DatasetPins["agentic_images"] };

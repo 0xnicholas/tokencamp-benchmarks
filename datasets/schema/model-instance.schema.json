@@ -12,20 +12,12 @@
       "minLength": 1,
       "description": "Stable, unique within the file: <benchmark>-<upstream index>."
     },
-    "benchmark": { "enum": ["gpqa_diamond", "mmlu_pro"] },
+    "benchmark": { "enum": ["gpqa_diamond", "mmlu_pro", "human_eval"] },
     "seed": { "$ref": "#/$defs/seed" },
     "input": { "type": "object" },
     "target": {
       "type": "object",
-      "required": ["answer"],
-      "additionalProperties": false,
-      "properties": {
-        "answer": {
-          "type": "string",
-          "pattern": "^[A-J]$",
-          "description": "The correct option's letter in the presented (frozen) option order."
-        }
-      }
+      "description": "The benchmark's grading material: an MCQ answer letter, or HumanEval's entry point + test imports + check body. Constrained per benchmark below."
     },
     "contamination": {
       "type": "object",
@@ -58,6 +50,18 @@
               "subdomain": { "type": "string", "minLength": 1 },
               "record_id": { "type": "string", "minLength": 1 }
             }
+          },
+          "target": {
+            "type": "object",
+            "required": ["answer"],
+            "additionalProperties": false,
+            "properties": {
+              "answer": {
+                "type": "string",
+                "pattern": "^[A-D]$",
+                "description": "The correct option's letter in the presented (frozen) option order."
+              }
+            }
           }
         }
       }
@@ -86,6 +90,58 @@
                 "description": "The upstream src tag (e.g. ori_mmlu-business)."
               },
               "question_id": { "type": "integer", "minimum": 0 }
+            }
+          },
+          "target": {
+            "type": "object",
+            "required": ["answer"],
+            "additionalProperties": false,
+            "properties": {
+              "answer": {
+                "type": "string",
+                "pattern": "^[A-J]$",
+                "description": "The correct option's letter in the presented (frozen) option order."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "benchmark": { "const": "human_eval" } } },
+      "then": {
+        "properties": {
+          "input": {
+            "type": "object",
+            "required": ["prompt"],
+            "additionalProperties": false,
+            "properties": {
+              "prompt": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The canonical completion prompt, verbatim upstream (signature + docstring, ends with a newline)."
+              }
+            }
+          },
+          "target": {
+            "type": "object",
+            "required": ["entry_point", "imports", "check_body"],
+            "additionalProperties": false,
+            "properties": {
+              "entry_point": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The canonical entry point (appears in the prompt's def)."
+              },
+              "imports": {
+                "type": "string",
+                "description": "The test module's import lines, hoisted and deduplicated at freeze; empty when the tests import nothing."
+              },
+              "check_body": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The check function's body, dedented one level, blanks dropped — exec'd as one program per attempt behind `def check(candidate):` + `check(<entry_point>)`."
+              }
             }
           }
         }

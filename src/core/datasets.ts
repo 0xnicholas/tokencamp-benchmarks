@@ -210,7 +210,7 @@ export type TaskInstance =
  */
 export const MODEL_DIR = "model";
 
-export const MODEL_BENCHMARKS = ["gpqa_diamond", "mmlu_pro"] as const;
+export const MODEL_BENCHMARKS = ["gpqa_diamond", "mmlu_pro", "human_eval"] as const;
 
 export type ModelBenchmarkId = (typeof MODEL_BENCHMARKS)[number];
 
@@ -240,6 +240,25 @@ export interface MmluProTarget {
   readonly answer: string;
 }
 
+/** HumanEval: the canonical completion prompt, verbatim upstream (ends with "\n"). */
+export interface HumanEvalInput {
+  readonly prompt: string;
+}
+
+/**
+ * HumanEval's grading material: the canonical entry point, the test module's
+ * import lines (hoisted out of the upstream test field's module preamble and
+ * check body — empty string when the tests import nothing), and the check
+ * function's body (dedented, one assert-statement program — the official
+ * harness execs it as `def check(candidate): <body>; check(<entry_point>)`).
+ * The reference solution is never vendored.
+ */
+export interface HumanEvalTarget {
+  readonly entry_point: string;
+  readonly imports: string;
+  readonly check_body: string;
+}
+
 interface ModelInstanceEnvelope<TBenchmark extends ModelBenchmarkId, TInput, TTarget> {
   readonly id: string;
   readonly benchmark: TBenchmark;
@@ -251,7 +270,12 @@ interface ModelInstanceEnvelope<TBenchmark extends ModelBenchmarkId, TInput, TTa
 
 export type GpqaInstance = ModelInstanceEnvelope<"gpqa_diamond", GpqaInput, GpqaTarget>;
 export type MmluProInstance = ModelInstanceEnvelope<"mmlu_pro", MmluProInput, MmluProTarget>;
-export type ModelInstance = GpqaInstance | MmluProInstance;
+export type HumanEvalInstance = ModelInstanceEnvelope<
+  "human_eval",
+  HumanEvalInput,
+  HumanEvalTarget
+>;
+export type ModelInstance = GpqaInstance | MmluProInstance | HumanEvalInstance;
 
 /** One 5-shot CoT example from the MMLU-Pro validation split (per category). */
 export interface MmluProFewShotExample {
@@ -608,6 +632,33 @@ export function validateModelInstance(value: unknown): string[] {
   if (!isRecord(target)) errors.push("target: expected an object");
   if (!isRecord(input) || !isRecord(target)) return errors;
 
+  if (benchmark === "human_eval") {
+    if (!nonEmptyString(input["prompt"])) {
+      errors.push("input.prompt: expected the completion prompt");
+    }
+    if (!nonEmptyString(target["entry_point"])) {
+      errors.push("target.entry_point: expected the canonical entry point");
+    }
+    if (typeof target["imports"] !== "string") {
+      errors.push("target.imports: expected the test module's import lines (possibly empty)");
+    }
+    const checkBody = target["check_body"];
+    if (!nonEmptyString(checkBody)) {
+      errors.push("target.check_body: expected the check function's body");
+    } else if (!checkBody.includes("assert")) {
+      errors.push("target.check_body: expected at least one assert statement");
+    }
+    if (
+      nonEmptyString(input["prompt"]) &&
+      nonEmptyString(target["entry_point"]) &&
+      !(input["prompt"] as string).includes(target["entry_point"] as string)
+    ) {
+      errors.push("target.entry_point: expected to appear in the prompt (the canonical def)");
+    }
+    return errors;
+  }
+
+  // The MCQ envelopes (gpqa_diamond, mmlu_pro): question + options + answer letter.
   if (!nonEmptyString(input["question"])) {
     errors.push("input.question: expected the question text");
   }

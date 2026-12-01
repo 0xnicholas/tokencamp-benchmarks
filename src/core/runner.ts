@@ -230,7 +230,7 @@ export async function runBenchmark(input: RunnerInput): Promise<RunResult> {
     epoch: row.epoch,
     content: row.content,
   }));
-  const scores = computeRunScores(benchmark, scoredRows);
+  const scores = await computeRunScores(benchmark, scoredRows);
 
   const configSnapshot: ConfigSnapshot = {
     benchmarkId: benchmark.meta.id,

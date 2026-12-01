@@ -476,7 +476,7 @@ async function run(args: CliArgs, budget: RunBudget | null): Promise<number> {
   // runner's own scores stand.
   const scored: RunScores | null =
     store !== null
-      ? computeRunScores(benchmark, scoredRowsFromAttempts(store.rows()))
+      ? await computeRunScores(benchmark, scoredRowsFromAttempts(store.rows()))
       : result.scores;
   if (store !== null) {
     await store.writeSummary(scored);

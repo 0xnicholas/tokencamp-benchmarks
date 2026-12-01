@@ -85,7 +85,7 @@ describe("model-layer scores reach summary.json (resume-safe composition)", () =
     // One correct answer, one wrong: 0.5 accuracy over two stored rows.
     store.appendAttempt(attempt("gpqa_diamond-0", "Answer: A"));
     store.appendAttempt(attempt("gpqa_diamond-1", "Answer: D"));
-    const scores = computeRunScores(benchmark, scoredRowsFromAttempts(store.rows()));
+    const scores = await computeRunScores(benchmark, scoredRowsFromAttempts(store.rows()));
     await store.writeSummary(scores);
 
     const summary = JSON.parse(await readFile(path.join(dir, "run-1", "summary.json"), "utf8"));
