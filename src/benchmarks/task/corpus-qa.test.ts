@@ -403,16 +403,21 @@ describe("corpus_qa — the verification seam", () => {
 });
 
 describe("corpus_qa — the stratum moves to its own seam when difficulty fills", () => {
-  test("instanceTiers carries difficulty again (empty pre-calibration); instanceStrata carries the answer_types slice", async () => {
+  test("instanceTiers carries calibrated difficulty again; instanceStrata carries the answer_types slice", async () => {
     // The frozen sample stratifies DROP by answer type. Pre-calibration the
     // stratum rode the tier seam (ticket #25); calibration (#26) fills
     // difficulty and the ADR-0003 amendment moves the seam back to it — the
     // stratum keeps its own additive seam so the reporting slice survives.
     const benchmark = createCorpusQaBenchmark();
     const instances = (await benchmark.loadInstances()) as CorpusQaInstance[];
-    expect(instanceTiersOf(instances).size).toBe(0); // pre-calibration: no difficulty yet
     const tiers = await benchmark.instanceTiers!();
-    expect(tiers.size).toBe(0); // the tier seam is difficulty's again
+    // The tier seam is difficulty's again: this seed is the one task type a
+    // Calibration Run covered, so every instance carries a measured tier.
+    expect(tiers.size).toBe(instances.length);
+    expect(tiers).toEqual(instanceTiersOf(instances));
+    for (const tier of tiers.values()) {
+      expect(["easy", "medium", "hard"]).toContain(tier);
+    }
     const strata = await benchmark.instanceStrata!();
     expect(strata.size).toBe(300);
     const counts = new Map<string, number>();

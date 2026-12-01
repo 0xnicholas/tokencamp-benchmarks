@@ -71,15 +71,43 @@ describe("frozen task dataset (CI gate)", () => {
     expect(agenticFirstReport).toHaveLength(50);
   });
 
-  test("every instance is uncalibrated and discloses contamination", () => {
+  test("difficulty is null unless a Calibration Run filled it, and every instance discloses contamination", () => {
     for (const file of instanceFiles(ROOT)) {
       for (const instance of loadInstanceFile(file)) {
-        expect(instance.difficulty).toBeNull();
+        // Difficulty comes only from a Calibration Run's baseline pass rate (ADR-0003).
+        // v1 calibrated one task type and deferred the rest (ADR-0003 deferral
+        // amendment), so both states are valid — and a filled one must be a real
+        // record, never a placeholder tier.
+        const difficulty = instance.difficulty;
+        if (difficulty !== null) {
+          expect(["easy", "medium", "hard"]).toContain(difficulty.tier);
+          expect(difficulty.baseline_pass_rate).toBeGreaterThanOrEqual(0);
+          expect(difficulty.baseline_pass_rate).toBeLessThanOrEqual(1);
+          expect(difficulty.calibrated_at).not.toBe("");
+        }
         expect(instance.contamination.disclosed).toBe(true);
         expect(instance.contamination.notes.length).toBeGreaterThan(0);
         expect(instance.verifier.name).toBe(TASK_TYPE_VERIFIER[instance.task_type]);
       }
     }
+  });
+
+  test("only the calibrated task type carries tiers; the deferred ones stay null", () => {
+    const tiered = new Map<string, number>();
+    const nulls = new Map<string, number>();
+    for (const file of instanceFiles(ROOT)) {
+      for (const instance of loadInstanceFile(file)) {
+        const bucket = instance.difficulty === null ? nulls : tiered;
+        bucket.set(instance.task_type, (bucket.get(instance.task_type) ?? 0) + 1);
+      }
+    }
+    // The deviation ADR-0003's deferral amendment records, pinned: corpus Q&A is
+    // the one calibrated seed, every other task type ships null.
+    expect([...tiered.keys()]).toEqual(["corpus_qa"]);
+    expect(tiered.get("corpus_qa")).toBe(corpusQa.length);
+    expect([...nulls.keys()].sort()).toEqual(
+      TASK_TYPES.filter((type) => type !== "corpus_qa").sort(),
+    );
   });
 
   test("ids are unique per file", () => {
