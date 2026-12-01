@@ -282,6 +282,8 @@ describe("RunArtifactStore.init — resume", () => {
     const { store: first, dir } = await makeStore();
     first.appendAttempt(attemptRow({ instanceId: "inst", epoch: 1 }));
     first.appendAttempt(attemptRow({ instanceId: "inst", epoch: 2 }));
+    const manifestPath = path.join(dir, "run-1", "manifest.json");
+    const created = JSON.parse(await readFile(manifestPath, "utf8"));
 
     const resumed = await RunArtifactStore.init({
       artifactDir: dir,
@@ -292,6 +294,11 @@ describe("RunArtifactStore.init — resume", () => {
     expect(resumed.rows()).toHaveLength(2);
     expect(resumed.completedUnits().has(attemptScopeKey("inst", 1))).toBe(true);
     expect(resumed.completedUnits().has(attemptScopeKey("inst", 3))).toBe(false);
+    // the manifest keeps its create time and records the resume instant
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    expect(manifest.createdAt).toBe(created.createdAt);
+    expect(manifest.resumedAt).toHaveLength(1);
+    expect(manifest.updatedAt).toBe(manifest.resumedAt[0]);
     // results.jsonl is append-only across the resume
     resumed.appendAttempt(attemptRow({ instanceId: "inst", epoch: 3 }));
     expect(resumed.rows()).toHaveLength(3);
@@ -386,6 +393,26 @@ describe("RunArtifactStore.init — resume", () => {
 });
 
 describe("RunArtifactStore.writeSummary", () => {
+  test("bumps the manifest's updatedAt to the summary's generatedAt — updatedAt is the run's last write", async () => {
+    // A finished run's manifest claimed it ended when it started (updatedAt was
+    // only written at create/resume), and the calibration fill read that back as
+    // `calibrated_at` (ticket #26 wrap-up).
+    const { store, dir } = await makeStore();
+    const manifestPath = path.join(dir, "run-1", "manifest.json");
+    const created = JSON.parse(await readFile(manifestPath, "utf8"));
+    expect(created.updatedAt).toBe(created.createdAt); // a fresh run has one instant
+
+    await store.writeSummary();
+
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    const summary = JSON.parse(await readFile(path.join(dir, "run-1", "summary.json"), "utf8"));
+    expect(manifest.updatedAt).toBe(summary.generatedAt);
+    expect(manifest.createdAt).toBe(created.createdAt);
+    expect(manifest.resumedAt).toEqual([]);
+    expect(manifest.updatedAt >= created.createdAt).toBe(true);
+    await rm(dir, { recursive: true, force: true });
+  });
+
   test("writes summary.json and rewrites it on every call (run end and resume)", async () => {
     const { store, dir } = await makeStore();
     store.appendAttempt(attemptRow({ instanceId: "inst", epoch: 1 }));

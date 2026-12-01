@@ -161,6 +161,9 @@ export class RunArtifactStore {
   readonly #completed = new Set<string>();
   readonly #overhead: HarnessOverhead;
   configHash: string = "";
+  /** The manifest's lifecycle timestamps: pinned at create, extended on resume. */
+  #createdAt = "";
+  #resumedAt: readonly string[] = [];
 
   private constructor(options: RunArtifactStoreOptions, runDir: string, overhead: HarnessOverhead) {
     this.#options = options;
@@ -190,7 +193,9 @@ export class RunArtifactStore {
           `${resultsPath} exists without a manifest.json — corrupt run directory, refusing to touch it`,
         );
       }
-      await store.#writeManifest({ createdAt: new Date().toISOString(), resumedAt: [] });
+      store.#createdAt = new Date().toISOString();
+      store.#resumedAt = [];
+      await store.#writeManifest(store.#createdAt);
       return store;
     }
 
@@ -214,8 +219,9 @@ export class RunArtifactStore {
     if (await Bun.file(verificationsPath).exists()) {
       store.#loadVerifications(await readFile(verificationsPath, "utf8"));
     }
-    const resumedAt = [...(stored.resumedAt ?? []), new Date().toISOString()];
-    await store.#writeManifest({ createdAt: stored.createdAt, resumedAt });
+    store.#createdAt = stored.createdAt;
+    store.#resumedAt = [...(stored.resumedAt ?? []), new Date().toISOString()];
+    await store.#writeManifest(new Date().toISOString());
     return store;
   }
 
@@ -289,30 +295,39 @@ export class RunArtifactStore {
     this.#rows[index] = { ...current, verification };
   }
 
-  /** Rewrites summary.json from the current rows (run end and resume, ADR-0002). */
+  /**
+   * Rewrites summary.json from the current rows (run end and resume, ADR-0002)
+   * and bumps the manifest's `updatedAt` to the same instant: the manifest's
+   * timestamps describe the run's lifecycle, and the last write is the summary
+   * that finalized its evidence. (`updatedAt` used to freeze at create/resume,
+   * so a finished run's manifest claimed it ended when it started — which the
+   * calibration fill then read back as `calibrated_at`, ticket #26.)
+   */
   async writeSummary(scores: RunScores | null = null): Promise<void> {
+    const generatedAt = new Date().toISOString();
     const summary = assembleSummary({
       runId: this.#options.runId,
       configHash: this.configHash,
       rows: this.rows(),
       overhead: this.#overhead,
-      generatedAt: new Date().toISOString(),
+      generatedAt,
       scores,
     });
     await writeFile(
       path.join(this.#runDir, "summary.json"),
       `${JSON.stringify(summary, null, 2)}\n`,
     );
+    await this.#writeManifest(generatedAt);
   }
 
-  async #writeManifest(times: { createdAt: string; resumedAt: readonly string[] }): Promise<void> {
+  async #writeManifest(updatedAt: string): Promise<void> {
     const { config } = this.#options;
     const manifest: StoredManifest = {
       format_version: MANIFEST_FORMAT_VERSION,
       runId: this.#options.runId,
-      createdAt: times.createdAt,
-      updatedAt: new Date().toISOString(),
-      resumedAt: times.resumedAt,
+      createdAt: this.#createdAt,
+      updatedAt,
+      resumedAt: this.#resumedAt,
       configHash: this.configHash,
       configSnapshot: config.configSnapshot,
       tokencampVersion: config.tokencampVersion,

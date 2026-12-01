@@ -32,6 +32,7 @@ import {
   type DifficultyRecord,
   type DifficultyTier,
 } from "../src/core/difficulty";
+import { canonicalJson } from "../src/core/artifacts";
 import { seededPermutation } from "../src/benchmarks/model/mcq/shuffle";
 import { SYNTHETIC_PER_TEMPLATE, generateSyntheticInstances } from "./seeds/synthetic-extraction";
 
@@ -1313,7 +1314,108 @@ interface CalibrationManifest {
 
 interface StoredCalibrationVerification {
   readonly instanceId: string;
+  readonly epoch: number;
+  readonly attempt: number;
   readonly verification: { readonly gate: boolean } | null;
+}
+
+/** One results.jsonl row, only the fields the fill's evidence gate reads. */
+interface StoredCalibrationAttemptRow {
+  readonly instanceId: string;
+  readonly epoch: number;
+  readonly attempt: number;
+  readonly status: string;
+  readonly stopReason?: string | null;
+  readonly rawCalls?: readonly { readonly status: string }[];
+}
+
+/**
+ * One frozen instance as comparable text: `difficulty` dropped and keys sorted
+ * (core's canonicalJson), so two files that carry the same instance compare
+ * equal exactly when they agree on everything the fill does not rewrite.
+ */
+function canonicalInstanceJson(instance: Record<string, unknown>): string {
+  const { difficulty: _difficulty, ...rest } = instance;
+  return canonicalJson(rest);
+}
+
+/** The ADR-0002 join key: a verdict joins onto the attempt row it graded. */
+function attemptKey(ref: {
+  readonly instanceId: string;
+  readonly epoch: number;
+  readonly attempt: number;
+}): string {
+  return `${ref.instanceId}\u0000${ref.epoch}\u0000${ref.attempt}`;
+}
+
+/**
+ * The run's attempt rows by join key, plus how many were upstream content-filter
+ * refusals (an instance outcome, ADR-0002) rather than gateway failures.
+ */
+function readAttemptRows(runId: string, runDir: string): Map<string, StoredCalibrationAttemptRow> {
+  const resultsPath = join(runDir, "results.jsonl");
+  if (!existsSync(resultsPath)) {
+    throw new Error(
+      `run ${runId} has no results.jsonl — its verdicts join onto rows it never wrote`,
+    );
+  }
+  const rows = new Map<string, StoredCalibrationAttemptRow>();
+  for (const line of readFileSync(resultsPath, "utf8").split("\n")) {
+    if (line.length === 0) continue;
+    const row = JSON.parse(line) as StoredCalibrationAttemptRow;
+    rows.set(attemptKey(row), row);
+  }
+  return rows;
+}
+
+/** True when the attempt row records an upstream content-filter refusal (ADR-0002). */
+function isContentFiltered(row: StoredCalibrationAttemptRow): boolean {
+  return (
+    row.stopReason === "content-filtered" ||
+    (row.rawCalls ?? []).some((call) => call.status === "content-filtered")
+  );
+}
+
+/**
+ * The evidence gate (ADR-0003 wrap-up, #26). An epoch the gateway never
+ * answered — 429/503, a timeout, a dropped connection — is scored gate-fail
+ * exactly like a wrong answer, so a congested gateway becomes Difficulty: the
+ * 2026-12-01 calibration runs recorded 61-97% refusals and every tier they
+ * produced tracked gateway availability, not the model. Such an attempt is not
+ * the Calibration Configuration's attempt at the task, so the fill refuses the
+ * run. Resume cannot repair it — a resumed run skips every (instance, epoch)
+ * that already has attempt rows, failed ones included — so a contaminated run
+ * is discarded and re-run under a fresh run id.
+ *
+ * Content-filter refusals are exempt: ADR-0002 classifies them as the
+ * instance's outcome (deterministic moderation of this input — the
+ * configuration cannot serve the instance), so they legitimately tier a run.
+ */
+function calibrationEvidenceGaps(
+  verifications: readonly StoredCalibrationVerification[],
+  rows: ReadonlyMap<string, StoredCalibrationAttemptRow>,
+): { readonly count: number; readonly first: string; readonly filtered: number } {
+  let count = 0;
+  let filtered = 0;
+  let first = "";
+  for (const verification of verifications) {
+    const row = rows.get(attemptKey(verification));
+    if (row === undefined) {
+      throw new Error(
+        `verification for ${verification.instanceId} epoch ${verification.epoch} attempt ${verification.attempt} has no attempt row — refusing the fill: the run's evidence streams do not join`,
+      );
+    }
+    if (isContentFiltered(row)) {
+      filtered++;
+      continue;
+    }
+    if (row.status === "ok") continue;
+    count++;
+    if (first === "") {
+      first = `${verification.instanceId} epoch ${verification.epoch} attempt ${verification.attempt} (${row.status})`;
+    }
+  }
+  return { count, first, filtered };
 }
 
 /**
@@ -1343,18 +1445,37 @@ function fillDifficulty(runId: string, runsDir: string): void {
   if (!Number.isInteger(attemptsPerInstance) || attemptsPerInstance < 1) {
     throw new Error(`run ${runId} has no attempts-per-instance in its manifest params`);
   }
+  // A run is finalized by its summary; an interrupted run's manifest cannot
+  // timestamp the calibration, and its attempts may be an arbitrary slice.
+  const summaryPath = join(runDir, "summary.json");
+  if (!existsSync(summaryPath)) {
+    throw new Error(
+      `run ${runId} has no summary.json — an unfinished calibration must not derive difficulty (resume the run with --resume-id)`,
+    );
+  }
 
   const verificationsPath = join(runDir, "verifications.jsonl");
   if (!existsSync(verificationsPath)) {
     throw new Error(`run ${runId} has no verifications.jsonl — nothing to derive rates from`);
   }
-  const attempts = readFileSync(verificationsPath, "utf8")
+  const verifications = readFileSync(verificationsPath, "utf8")
     .split("\n")
     .filter((line) => line.length > 0)
-    .map((line) => {
-      const row = JSON.parse(line) as StoredCalibrationVerification;
-      return { instanceId: row.instanceId, gate: row.verification?.gate ?? null };
-    });
+    .map((line) => JSON.parse(line) as StoredCalibrationVerification);
+  const gaps = calibrationEvidenceGaps(verifications, readAttemptRows(runId, runDir));
+  if (gaps.count > 0) {
+    throw new Error(
+      `run ${runId}: ${gaps.count} of ${verifications.length} verified attempt(s) never got a model answer (first: ${gaps.first}) — refusing the fill: a gateway refusal is not a Baseline Pass Rate (ADR-0003). Resume cannot repair it (it skips units that already have rows, failed ones included): start a fresh run.` +
+        (gaps.filtered > 0
+          ? ` ${gaps.filtered} content-filtered attempt(s) are exempt (admitted as instance outcomes).`
+          : ""),
+    );
+  }
+
+  const attempts = verifications.map((verification) => ({
+    instanceId: verification.instanceId,
+    gate: verification.verification?.gate ?? null,
+  }));
   const rates = baselineRatesFromVerifications(attempts, attemptsPerInstance);
   const calibratedAt = manifest.updatedAt;
   const records = new Map<string, DifficultyRecord>();
@@ -1367,26 +1488,34 @@ function fillDifficulty(runId: string, runsDir: string): void {
 
   // Fill the files; a run instance missing from every file is config drift and
   // refuses before anything is written.
+  //
+  // One benchmark id may span files that share instances on purpose: the
+  // agentic single-shot form loads the full 300, and the first-report 50 are a
+  // subset of them, so the same run fills both files and the two copies of a
+  // shared instance must agree (ADR-0003). A shared id whose content differs
+  // outside `difficulty` is drift and refuses.
   const coveredIds = new Set(rates.keys());
-  const seenIds = new Set<string>();
-  const touched: { path: string; text: string; filled: number; instances: number }[] = [];
+  const seenIds = new Map<string, string>();
+  const touched: { path: string; text: string; filled: number }[] = [];
   for (const file of files) {
     if (!existsSync(file)) {
       throw new Error(`${file} is missing — the frozen dataset must be on disk to fill`);
     }
     const original = readFileSync(file, "utf8");
-    let fileInstances = 0;
     for (const line of original.split("\n")) {
       if (line.length === 0) continue;
-      const { id } = JSON.parse(line) as { id: string };
-      if (seenIds.has(id)) {
-        throw new Error(`${file}: duplicate instance id ${id} across the benchmark's files`);
+      const instance = JSON.parse(line) as Record<string, unknown> & { id: string };
+      const canonical = canonicalInstanceJson(instance);
+      const previous = seenIds.get(instance.id);
+      if (previous !== undefined && previous !== canonical) {
+        throw new Error(
+          `${file}: instance ${instance.id} differs from the same id in another file of "${benchmarkId}" — refusing the fill: one instance cannot carry two datasets`,
+        );
       }
-      seenIds.add(id);
-      fileInstances++;
+      seenIds.set(instance.id, canonical);
     }
     const { text, changedCount } = applyDifficultyToInstancesText(original, records);
-    touched.push({ path: file, text, filled: changedCount, instances: fileInstances });
+    touched.push({ path: file, text, filled: changedCount });
   }
   const drift = [...coveredIds].filter((id) => !seenIds.has(id));
   if (drift.length > 0) {
@@ -1422,18 +1551,19 @@ function fillDifficulty(runId: string, runsDir: string): void {
   }
   writeFileSync(pinsPath, `${JSON.stringify(pins, null, 2)}\n`);
 
-  let spend = "(no summary.json — spend not reported)";
-  const summaryPath = join(runDir, "summary.json");
-  if (existsSync(summaryPath)) {
-    const summary = JSON.parse(readFileSync(summaryPath, "utf8")) as {
-      money?: { totalSpendUsd?: number };
-    };
-    if (typeof summary.money?.totalSpendUsd === "number") {
-      spend = `$${summary.money.totalSpendUsd.toFixed(6)} settled`;
-    }
-  }
+  // The summary is the run's finalization (required above), so its money block
+  // is the spend the ticket reports (ADR-0006).
+  const summary = JSON.parse(readFileSync(summaryPath, "utf8")) as {
+    money?: { totalSpendUsd?: number };
+  };
+  const spend =
+    typeof summary.money?.totalSpendUsd === "number"
+      ? `$${summary.money.totalSpendUsd.toFixed(6)} settled`
+      : "(summary.json carries no money.totalSpendUsd)";
   const tiers = `${tierCounts.hard} hard / ${tierCounts.medium} medium / ${tierCounts.easy} easy`;
-  const instances = touched.reduce((sum, t) => sum + t.instances, 0);
+  // Distinct instances, not per-file lines: a shared instance fills in every
+  // file that carries it and is one instance (the agentic pair).
+  const instances = seenIds.size;
   const unfilled = instances - coveredIds.size;
   console.log(
     `✓ ${benchmarkId}: filled ${coveredIds.size} of ${instances} instance(s) from ${runId} — ${tiers}` +
