@@ -18,6 +18,8 @@ datasets/
   agentic_repo_task/swebench-lite/          # SWE-bench Lite, all adopted (300)
   agentic_repo_task/swebench-lite-first-report/     # pinned subset for the first report (50)
   model/mmlu_pro/                           # MMLU-Pro test split (12,032) + few-shot.json
+  model/human_eval/                         # HumanEval problems (164)
+  model/ifeval/                             # IFEval prompts + frozen kwargs (541)
 ```
 
 GPQA-Diamond (the model layer's reasoning benchmark) is **not** vendored: its
