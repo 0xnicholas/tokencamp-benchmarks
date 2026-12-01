@@ -3,6 +3,7 @@ import {
   applyDifficultyToInstancesText,
   baselineRatesFromVerifications,
   tierForBaselinePassRate,
+  type DifficultyRecord,
 } from "./difficulty";
 
 describe("tierForBaselinePassRate", () => {
@@ -70,6 +71,21 @@ describe("applyDifficultyToInstancesText", () => {
     );
     expect(result.changedCount).toBe(0);
     expect(result.text).toBe(TEXT);
+  });
+
+  test("a fully covered multi-file benchmark rewrites each file independently", () => {
+    // The extraction shape: one benchmark id over two seed files. Files are
+    // filled independently; the fill's unfilled accounting counts the union
+    // of instances once (fetch-datasets.ts), so both files fully covered →
+    // nothing left unfilled.
+    const records = new Map<string, DifficultyRecord>([
+      ["syn-1", { tier: "easy", baseline_pass_rate: 1, calibrated_at: "x" }],
+      ["syn-2", { tier: "hard", baseline_pass_rate: 0, calibrated_at: "x" }],
+    ]);
+    const a = applyDifficultyToInstancesText('{"id":"syn-1","difficulty":null}\n', records);
+    const b = applyDifficultyToInstancesText('{"id":"syn-2","difficulty":null}\n', records);
+    expect(a.changedCount).toBe(1);
+    expect(b.changedCount).toBe(1);
   });
 });
 

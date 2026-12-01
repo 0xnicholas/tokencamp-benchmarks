@@ -1369,12 +1369,13 @@ function fillDifficulty(runId: string, runsDir: string): void {
   // refuses before anything is written.
   const coveredIds = new Set(rates.keys());
   const seenIds = new Set<string>();
-  const touched: { path: string; text: string; filled: number; unfilled: number }[] = [];
+  const touched: { path: string; text: string; filled: number; instances: number }[] = [];
   for (const file of files) {
     if (!existsSync(file)) {
       throw new Error(`${file} is missing — the frozen dataset must be on disk to fill`);
     }
     const original = readFileSync(file, "utf8");
+    let fileInstances = 0;
     for (const line of original.split("\n")) {
       if (line.length === 0) continue;
       const { id } = JSON.parse(line) as { id: string };
@@ -1382,9 +1383,10 @@ function fillDifficulty(runId: string, runsDir: string): void {
         throw new Error(`${file}: duplicate instance id ${id} across the benchmark's files`);
       }
       seenIds.add(id);
+      fileInstances++;
     }
     const { text, changedCount } = applyDifficultyToInstancesText(original, records);
-    touched.push({ path: file, text, filled: changedCount, unfilled: seenIds.size - changedCount });
+    touched.push({ path: file, text, filled: changedCount, instances: fileInstances });
   }
   const drift = [...coveredIds].filter((id) => !seenIds.has(id));
   if (drift.length > 0) {
@@ -1431,9 +1433,10 @@ function fillDifficulty(runId: string, runsDir: string): void {
     }
   }
   const tiers = `${tierCounts.hard} hard / ${tierCounts.medium} medium / ${tierCounts.easy} easy`;
-  const unfilled = touched.reduce((sum, t) => sum + t.unfilled, 0);
+  const instances = touched.reduce((sum, t) => sum + t.instances, 0);
+  const unfilled = instances - coveredIds.size;
   console.log(
-    `✓ ${benchmarkId}: filled ${coveredIds.size} instance(s) from ${runId} — ${tiers}` +
+    `✓ ${benchmarkId}: filled ${coveredIds.size} of ${instances} instance(s) from ${runId} — ${tiers}` +
       (unfilled > 0 ? `; ${unfilled} instance(s) the run never touched stay unfilled` : "") +
       `\n  spend: ${spend}\n  calibrated_at: ${calibratedAt} (${attemptsPerInstance} attempts/instance, ${manifest.configSnapshot.model})`,
   );
