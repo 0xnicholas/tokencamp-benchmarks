@@ -4,7 +4,7 @@
 
 一个衡量智能资源两种经济性的基准平台，全部通过 tokencamp API 运行：
 
-- **Token Economics（令牌经济学）** — 每单位花费能买到多少模型能力。由 **Model Benchmark（模型基准）** 衡量：对能力数据集的单次模型调用（质量、成本、速度）。
+- **Token Economics（词元经济学）** — 每单位花费能买到多少模型能力。由 **Model Benchmark（模型基准）** 衡量：对能力数据集的单次模型调用（质量、成本、速度）。
 - **Task Economics（任务经济学）** — 智能转化为业务成果的效率。由 **Task Benchmark（任务基准）** 衡量：完整的任务配置（模型 + 提示词 + 工具 + 智能体循环 + 运行时）对任务数据集，用确定性质量门（Quality Gate）评分，以 **CPET**（每有效任务成本，Cost Per Effective Task）计价。
 
 术语在 [GLOSSARY.md](GLOSSARY.md) 中有精确定义；设计决策见 [docs/adr/](docs/adr/)。
